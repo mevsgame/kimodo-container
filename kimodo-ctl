@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DATA_DIR="${ROOT_DIR}/data"
+mkdir -p "${DATA_DIR}/huggingface" "${DATA_DIR}/int8_cache" "${DATA_DIR}/outputs"
+
+if command -v podman >/dev/null 2>&1; then
+  RUNTIME="podman"
+elif command -v docker >/dev/null 2>&1; then
+  RUNTIME="docker"
+else
+  echo "Error: neither podman nor docker is installed." >&2
+  exit 1
+fi
+
+BACKEND="${KIMODO_BACKEND:-}"
+if [ -z "${BACKEND}" ]; then
+  if [ -e /dev/dri/renderD128 ] && ! command -v nvidia-smi >/dev/null 2>&1; then
+    BACKEND="xpu"
+  elif command -v nvidia-smi >/dev/null 2>&1; then
+    BACKEND="cuda"
+  else
+    BACKEND="xpu"
+  fi
+fi
+
+IMAGE="kimodo-container:${BACKEND}"
+PORT="${KIMODO_PORT:-8000}"
+
+GPU_FLAGS=()
+if [ "${BACKEND}" = "xpu" ]; then
+  GPU_FLAGS+=(--device /dev/dri)
+  if [ "${RUNTIME}" = "podman" ]; then
+    GPU_FLAGS+=(--group-add keep-groups)
+  fi
+else
+  GPU_FLAGS+=(--gpus all)
+fi
+
+TTY_FLAGS=()
+if [ -t 0 ] && [ -t 1 ]; then
+  TTY_FLAGS=(-it)
+fi
+
+ENV_FLAGS=()
+for var in KIMODO_INT8_GPU KIMODO_INT8_XPU TEXT_ENCODER_DEVICE LOCAL_CACHE HF_TOKEN KIMODO_MODEL; do
+  if [ -n "${!var:-}" ]; then
+    ENV_FLAGS+=(-e "${var}=${!var}")
+  fi
+done
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+  build)
+    target="${1:-${BACKEND}}"
+    exec "${RUNTIME}" build -t "kimodo-container:${target}" -f "${ROOT_DIR}/Containerfile.${target}" "${ROOT_DIR}"
+    ;;
+  hf-login)
+    exec "${RUNTIME}" run --rm -it \
+      -v "${DATA_DIR}:/data" \
+      --entrypoint /app/.venv/bin/hf \
+      "${IMAGE}" auth login
+    ;;
+  build-int8)
+    exec "${RUNTIME}" run --rm "${TTY_FLAGS[@]}" \
+      -v "${DATA_DIR}:/data" \
+      "${ENV_FLAGS[@]}" \
+      --entrypoint /app/.venv/bin/python \
+      "${IMAGE}" /app/int8_text_encoder.py
+    ;;
+  serve)
+    exec "${RUNTIME}" run --rm "${TTY_FLAGS[@]}" \
+      "${GPU_FLAGS[@]}" \
+      -p "${PORT}:8000" \
+      -v "${DATA_DIR}:/data" \
+      "${ENV_FLAGS[@]}" \
+      --entrypoint /app/.venv/bin/python \
+      "${IMAGE}" /app/api_server.py
+    ;;
+  generate)
+    exec "${RUNTIME}" run --rm "${TTY_FLAGS[@]}" \
+      "${GPU_FLAGS[@]}" \
+      -v "${DATA_DIR}:/data" \
+      "${ENV_FLAGS[@]}" \
+      "${IMAGE}" kimodo.scripts.generate "$@"
+    ;;
+  help|-h|--help)
+    cat <<EOF
+Usage: ./kimodo-ctl <command> [args]
+
+Commands:
+  build [xpu|cuda]     Build the container image (auto-detects xpu/cuda by default)
+  hf-login             Authenticate with Hugging Face inside the container
+  build-int8           Download & quantize LLM2Vec-Llama-3-8B to INT8 (~7.5 GiB)
+  serve                Start the FastAPI motion server on port \${KIMODO_PORT:-8000}
+  generate [args...]   Run kimodo.scripts.generate inside the container
+
+Environment overrides:
+  KIMODO_BACKEND=xpu|cuda     Force backend
+  KIMODO_PORT=8000            API port
+  KIMODO_INT8_GPU=0           Disable INT8 GPU encoder (offload BF16 encoder to CPU)
+  LOCAL_CACHE=true            Skip online Hugging Face checks after initial download
+EOF
+    ;;
+  *)
+    echo "Unknown command: ${cmd}. Run './kimodo-ctl help'." >&2
+    exit 1
+    ;;
+esac

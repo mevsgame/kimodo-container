@@ -1,0 +1,43 @@
+services:
+  kimodo-xpu:
+    image: kimodo-container:xpu
+    build:
+      context: .
+      dockerfile: Containerfile.xpu
+    profiles: ["xpu"]
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - keep-groups
+    ports:
+      - "${KIMODO_PORT:-8000}:8000"
+    volumes:
+      - ./data:/data
+    environment:
+      - KIMODO_INT8_GPU=${KIMODO_INT8_GPU:-1}
+      - TEXT_ENCODER_DEVICE=${TEXT_ENCODER_DEVICE:-}
+      - LOCAL_CACHE=${LOCAL_CACHE:-false}
+    entrypoint: ["/app/.venv/bin/python", "/app/api_server.py"]
+
+  kimodo-cuda:
+    image: kimodo-container:cuda
+    build:
+      context: .
+      dockerfile: Containerfile.cuda
+    profiles: ["cuda"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    ports:
+      - "${KIMODO_PORT:-8000}:8000"
+    volumes:
+      - ./data:/data
+    environment:
+      - KIMODO_INT8_GPU=${KIMODO_INT8_GPU:-1}
+      - TEXT_ENCODER_DEVICE=${TEXT_ENCODER_DEVICE:-}
+      - LOCAL_CACHE=${LOCAL_CACHE:-false}
+    entrypoint: ["/app/.venv/bin/python", "/app/api_server.py"]

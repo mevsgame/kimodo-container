@@ -1,0 +1,138 @@
+# kimodo-container
+
+Containerized **NVIDIA Kimodo** (`nv-tlabs/kimodo`) motion generation **FastAPI server & CLI** with **TorchAO INT8** text-encoder quantization.
+
+- **No host Python / `uv` / `hf` CLI required** — everything runs inside Podman or Docker.
+- **Intel Arc (XPU) on Linux** via `Containerfile.xpu` + a lightweight PyTorch CUDA-to-XPU shim (`src/xpu_cuda_shim.py`).
+- **NVIDIA (CUDA) on Windows (Docker Desktop / WSL2) or Linux** via `Containerfile.cuda`.
+- **Fits in 12 GB VRAM** (~8.7 GiB total for INT8 `LLM2Vec-Llama-3-8B` + `Kimodo-SOMA-RP-v1.2`), generating a 3-second animation in **~2–3 seconds** once warm.
+
+---
+
+## 1. Hugging Face License & Token (One-Time Prerequisite)
+
+Kimodo's text encoder (`LLM2Vec`) uses **`meta-llama/Meta-Llama-3-8B-Instruct`**, which is a gated model on Hugging Face:
+
+1. Create or sign in to your Hugging Face account.
+2. Open **[meta-llama/Meta-Llama-3-8B-Instruct](https://huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct)**, expand the license form, accept the Meta Llama 3 Community License, and wait for access approval (usually granted within a few minutes).
+3. Create an access token at **[huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)** (if using a fine-grained token, enable **Read access to contents of all public gated repos you can access**).
+
+---
+
+## 2. Quickstart: Intel Arc (Linux + Podman)
+
+**Prerequisites:** Linux kernel 6.12+, Resizable BAR enabled in BIOS, `podman`, `git`, and your user in the `render` / `video` groups.
+
+```bash
+git clone https://github.com/mevsgame/kimodo-container.git
+cd kimodo-container
+
+# 1. Build the Intel XPU container
+./kimodo-ctl build xpu
+
+# 2. Log in to Hugging Face (stored in ./data/huggingface)
+./kimodo-ctl hf-login
+
+# 3. One-time: download & quantize LLM2Vec-Llama-3-8B to INT8 (~7.5 GiB in ./data/int8_cache)
+./kimodo-ctl build-int8
+
+# 4. Start the FastAPI server on http://127.0.0.1:8000
+./kimodo-ctl serve
+```
+
+> **8 GB VRAM Intel GPUs (e.g. Arc A750 / A580) or Intel Core Ultra iGPUs:**
+> Skip `./kimodo-ctl build-int8` and run with `KIMODO_INT8_GPU=0 TEXT_ENCODER_DEVICE=cpu ./kimodo-ctl serve` to keep the text encoder in system RAM (~1.14 GiB VRAM used).
+
+---
+
+## 3. Quickstart: NVIDIA (Windows Docker Desktop / WSL2 or Linux)
+
+The same codebase runs natively on NVIDIA GPUs via `Containerfile.cuda` (with **Docker Desktop + WSL2** on Windows, or Docker/Podman on Linux).
+
+### Using `docker compose` (PowerShell / Windows Terminal or Linux)
+
+```powershell
+git clone https://github.com/mevsgame/kimodo-container.git
+cd kimodo-container
+mkdir data\huggingface, data\int8_cache, data\outputs
+
+# 1. Build the NVIDIA CUDA image
+docker compose --profile cuda build
+
+# 2. Log in to Hugging Face (paste your token when prompted)
+docker run --rm -it -v "${PWD}\data:/data" --entrypoint /app/.venv/bin/hf kimodo-container:cuda auth login
+
+# 3. (Recommended for 12 GB GPUs) Build the INT8 text encoder cache (~7.5 GiB)
+docker run --rm -v "${PWD}\data:/data" --entrypoint /app/.venv/bin/python kimodo-container:cuda /app/int8_text_encoder.py
+
+# 4. Start the FastAPI server on http://127.0.0.1:8000
+docker compose --profile cuda up
+```
+
+*(On Linux with Docker or Podman + NVIDIA Container Toolkit, `./kimodo-ctl` auto-detects `nvidia-smi` and runs the `cuda` profile automatically.)*
+
+> **8 GB VRAM NVIDIA GPUs:**
+> Set `KIMODO_INT8_GPU=0` and `TEXT_ENCODER_DEVICE=cpu` in your environment before starting the server to offload the text encoder to host RAM.
+
+---
+
+## 4. Using the Web API
+
+Once `./kimodo-ctl serve` (or `docker compose --profile cuda up`) is running:
+
+- **Swagger UI:** `http://127.0.0.1:8000/docs`
+- **Health & VRAM:** `GET http://127.0.0.1:8000/health`
+- **Skeleton metadata:** `GET http://127.0.0.1:8000/skeleton`
+- **List generated files:** `GET http://127.0.0.1:8000/files`
+- **Download a generated file:** `GET http://127.0.0.1:8000/files/<filename>`
+
+### Generate Motion (`POST /generate`)
+
+By default (`"format": "links"`), `/generate` saves both `.bvh` and `.npz` into `./data/outputs` and returns download URLs:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/generate \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "a person walks forward and waves", "duration": 3.0, "diffusion_steps": 50}'
+```
+
+Example response:
+```json
+{
+  "id": "motion_1796551200_a1b2c3",
+  "prompt": "a person walks forward and waves",
+  "fps": 30.0,
+  "num_frames": 90,
+  "generation_time_ms": 3042.1,
+  "bvh_url": "http://127.0.0.1:8000/files/motion_1796551200_a1b2c3.bvh",
+  "npz_url": "http://127.0.0.1:8000/files/motion_1796551200_a1b2c3.npz",
+  "local_bvh": "motion_1796551200_a1b2c3.bvh",
+  "local_npz": "motion_1796551200_a1b2c3.npz"
+}
+```
+
+Supported `"format"` values:
+- `"links"` *(default)* — saves `.bvh` + `.npz` and returns JSON with `bvh_url` / `npz_url`.
+- `"bvh"` — returns the `.bvh` file directly in the response body.
+- `"npz"` — returns the `.npz` file directly in the response body.
+- `"json"` — returns `joint_names`, `joint_parents`, `root_positions`, `posed_joints`, `local_rot_quats_xyzw`, and `foot_contacts` inline.
+
+### Importing into Blender
+Open Blender → **File → Import → Motion Capture (.bvh)** → select the downloaded `.bvh` (30 fps).
+
+---
+
+## 5. CLI Usage (Without the API Server)
+
+```bash
+./kimodo-ctl generate "a person jumps and lands" --duration 3.0 --bvh --output /data/outputs/jump
+```
+
+Outputs are written to `./data/outputs/jump.npz` and `./data/outputs/jump.bvh`.
+
+---
+
+## Credits & Licenses
+- Wrapper & shim code in this repository: **Apache-2.0**
+- Upstream motion model: **[nv-tlabs/kimodo](https://github.com/nv-tlabs/kimodo)** (Apache-2.0; model weights subject to NVIDIA's model license on Hugging Face)
+- Text encoder base: **[meta-llama/Meta-Llama-3-8B-Instruct](https://huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct)** (Meta Llama 3 Community License) & **[McGill-NLP/LLM2Vec](https://github.com/McGill-NLP/llm2vec)**

@@ -1,0 +1,24 @@
+FROM python:3.12-slim
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends git cmake g++ make && \
+    rm -rf /var/lib/apt/lists/* && \
+    pip install --no-cache-dir uv
+
+WORKDIR /app
+
+RUN uv venv --python 3.12 /app/.venv && \
+    uv pip install --python /app/.venv/bin/python torch torchvision --index-url https://download.pytorch.org/whl/cu128 && \
+    uv pip install --python /app/.venv/bin/python torchao --no-deps && \
+    git clone --depth 1 https://github.com/nv-tlabs/kimodo.git /opt/kimodo && \
+    uv pip install --python /app/.venv/bin/python -e /opt/kimodo && \
+    rm -rf /root/.cache/uv
+
+COPY src/ /app/
+
+ENV HF_HOME=/data/huggingface
+ENV KIMODO_INT8_CACHE_DIR=/data/int8_cache
+ENV KIMODO_OUTPUT_DIR=/data/outputs
+ENV PYTHONUNBUFFERED=1
+
+ENTRYPOINT ["/app/.venv/bin/python", "/app/run_kimodo.py"]
