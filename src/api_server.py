@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import sys
@@ -11,7 +12,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Annotated, Any, Literal, Optional, Union
 
 # Prevent any CWD/mount containing a bare `kimodo/` git-clone folder from shadowing the installed package.
 sys.path = [
@@ -49,19 +50,28 @@ if _use_int8_gpu:
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import uvicorn  # noqa: E402
-from fastapi import FastAPI, HTTPException, Request, Response  # noqa: E402
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile  # noqa: E402
 from fastapi.responses import FileResponse  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 from scipy.spatial.transform import Rotation  # noqa: E402
 
-from kimodo import DEFAULT_MODEL, load_model  # noqa: E402
+from kimodo import AVAILABLE_MODELS, DEFAULT_MODEL, load_model  # noqa: E402
+from kimodo.constraints import (  # noqa: E402
+    TYPE_TO_CLASS,
+    EndEffectorConstraintSet,
+    FullBodyConstraintSet,
+    Root2DConstraintSet,
+    _convert_constraint_local_rots_to_skeleton,
+)
 from kimodo.exports.bvh import save_motion_bvh  # noqa: E402
-from kimodo.exports.motion_io import save_kimodo_npz  # noqa: E402
+from kimodo.exports.motion_io import load_kimodo_npz, save_kimodo_npz  # noqa: E402
 from kimodo.skeleton import SOMASkeleton30, global_rots_to_local_rots  # noqa: E402
 from kimodo.tools import seed_everything  # noqa: E402
 
 OUTPUT_DIR = Path(os.environ.get("KIMODO_OUTPUT_DIR", "/data/outputs"))
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+POSES_DIR = OUTPUT_DIR / "poses"
+POSES_DIR.mkdir(parents=True, exist_ok=True)
 
 _STATE: dict = {
     "model": None,
@@ -119,18 +129,589 @@ app = FastAPI(
 )
 
 
+class PoseRef(BaseModel):
+    file: str = Field(..., min_length=1, description="Filename of an existing .npz in /data/outputs.")
+    frame: int = Field(0, description="Frame index to extract (supports negative indices like -1).")
+
+
+class SavePoseRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=64, description="Pose name (alphanumeric, _, -).")
+    file: str = Field(..., min_length=1, description="Filename of an existing .npz in /data/outputs.")
+    frame: int = Field(0, description="Frame index to extract (supports negative indices like -1).")
+
+
+class PoseKeyframe(BaseModel):
+    frame: int = Field(..., description="Frame index for this keyframe (supports negative indices like -1).")
+    pose: Union[str, PoseRef] = Field(
+        ...,
+        description="Saved pose name (from /poses) or {file, frame} in /data/outputs.",
+    )
+    smooth_root_2d: Optional[list[float]] = Field(
+        None,
+        description="Optional [x, z] root position override in meters.",
+    )
+
+
+class Root2DConstraint(BaseModel):
+    type: Literal["root2d"]
+    frame_indices: list[int] = Field(..., min_length=1, description="Frame indices along the trajectory.")
+    smooth_root_2d: list[list[float]] = Field(
+        ...,
+        min_length=1,
+        description="2D root positions [[x, z], ...] in meters (xz ground plane).",
+    )
+    global_root_heading: Optional[list[list[float]]] = Field(
+        None,
+        description="Optional per-frame heading vectors [[cos(theta), sin(theta)], ...].",
+    )
+    heading_angles: Optional[list[float]] = Field(
+        None,
+        description="Optional per-frame heading angles in radians (alternative to global_root_heading).",
+    )
+
+
+class FullBodyConstraint(BaseModel):
+    type: Literal["fullbody"]
+    frame_indices: Optional[list[int]] = Field(None, description="Frame indices for native constraint mode.")
+    local_joints_rot: Optional[list[list[list[float]]]] = Field(
+        None,
+        description="Axis-angle local joint rotations [N, J, 3] for native constraint mode.",
+    )
+    root_positions: Optional[list[list[float]]] = Field(
+        None,
+        description="Root positions [N, 3] in meters for native constraint mode.",
+    )
+    smooth_root_2d: Optional[list[list[float]]] = Field(
+        None,
+        description="Optional 2D root positions [N, 2] in meters.",
+    )
+    keyframes: Optional[list[PoseKeyframe]] = Field(
+        None,
+        description="Ergonomic keyframe list referencing saved poses or output .npz frames.",
+    )
+
+
+class EndEffectorConstraint(BaseModel):
+    type: Literal["left-hand", "right-hand", "left-foot", "right-foot", "end-effector"]
+    frame_indices: Optional[list[int]] = Field(None, description="Frame indices for native constraint mode.")
+    local_joints_rot: Optional[list[list[list[float]]]] = Field(
+        None,
+        description="Axis-angle local joint rotations [N, J, 3] for native constraint mode.",
+    )
+    root_positions: Optional[list[list[float]]] = Field(
+        None,
+        description="Root positions [N, 3] in meters for native constraint mode.",
+    )
+    smooth_root_2d: Optional[list[list[float]]] = Field(
+        None,
+        description="Optional 2D root positions [N, 2] in meters.",
+    )
+    keyframes: Optional[list[PoseKeyframe]] = Field(
+        None,
+        description="Ergonomic keyframe list referencing saved poses or output .npz frames.",
+    )
+    joint_names: Optional[list[str]] = Field(
+        None,
+        description="Joint names to constrain (required when type='end-effector').",
+    )
+
+
+ConstraintInput = Annotated[
+    Union[Root2DConstraint, FullBodyConstraint, EndEffectorConstraint],
+    Field(discriminator="type"),
+]
+
+
 class GenerateRequest(BaseModel):
-    prompt: str = Field(..., min_length=1, description="Text prompt describing the motion.")
-    duration: float = Field(3.0, ge=0.5, le=15.0, description="Duration in seconds (0.5 - 15.0).")
+    prompt: Optional[str] = Field(None, min_length=1, description="Single text prompt describing the motion.")
+    prompts: Optional[list[str]] = Field(
+        None,
+        min_length=1,
+        description="List of text prompts (sequential segments if multi_prompt=True, or batch if multi_prompt=False).",
+    )
+    duration: Optional[float] = Field(None, ge=0.5, le=15.0, description="Duration in seconds (0.5 - 15.0; default 3.0).")
+    durations: Optional[list[float]] = Field(
+        None,
+        min_length=1,
+        description="Per-prompt durations in seconds (each 0.5 - 15.0).",
+    )
+    num_frames: Optional[Union[int, list[int]]] = Field(
+        None,
+        description="Exact frame count or per-prompt list of frame counts (1 - 450).",
+    )
+    multi_prompt: bool = Field(
+        True,
+        description="If True, stitch multiple prompts sequentially; if False, generate independent batch samples.",
+    )
+    num_transition_frames: int = Field(
+        5,
+        ge=1,
+        le=60,
+        description="Number of overlapping blend frames between consecutive segments in multi_prompt mode.",
+    )
     diffusion_steps: int = Field(50, ge=5, le=200, description="Number of denoising steps.")
+    num_samples: int = Field(1, ge=1, le=16, description="Number of motion samples to generate.")
     seed: Optional[int] = Field(None, description="Optional RNG seed.")
     post_processing: bool = Field(True, description="Apply foot-skating post-processing.")
+    root_margin: float = Field(
+        0.04,
+        ge=0.0,
+        le=2.0,
+        description="Horizontal root deviation margin (meters) for post-processing correction.",
+    )
+    first_heading_angle: Optional[Union[float, list[float]]] = Field(
+        None,
+        description="Initial body heading angle in radians (default 0.0, facing +Z).",
+    )
     format: Literal["links", "bvh", "json", "npz"] = Field(
         "links",
         description="Output mode: links (saves .bvh + .npz and returns download URLs), bvh, json, or npz.",
     )
     filename: Optional[str] = Field(None, description="Optional filename stem when format='links'.")
     bvh_standard_tpose: bool = Field(False, description="Use standard T-pose rest pose for BVH.")
+    start_pose: Optional[Union[str, PoseRef]] = Field(
+        None,
+        description="Saved pose name (from /poses) or {file, frame} in /data/outputs to pin at frame 0.",
+    )
+    end_pose: Optional[Union[str, PoseRef]] = Field(
+        None,
+        description="Saved pose name (from /poses) or {file, frame} in /data/outputs to pin at the final frame.",
+    )
+    constraints: Optional[list[ConstraintInput]] = Field(
+        None,
+        description="List of Kimodo kinematic constraints (root2d, fullbody, left-hand, right-hand, left-foot, right-foot, end-effector).",
+    )
+    cfg_type: Optional[Literal["separated", "regular", "nocfg"]] = Field(
+        None,
+        description="Classifier-free guidance mode: separated, regular, or nocfg.",
+    )
+    cfg_weight: Optional[Union[float, list[float]]] = Field(
+        None,
+        description="CFG scale(s): single float for regular, or [text_weight, constraint_weight] for separated.",
+    )
+
+
+def _validate_pose_name(name: str) -> str:
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid pose name: use 1-64 characters from [a-zA-Z0-9_-].",
+        )
+    return name
+
+
+def _validate_output_npz(filename: str) -> Path:
+    if "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".npz"):
+        raise HTTPException(status_code=400, detail="Invalid .npz filename.")
+    target = (OUTPUT_DIR / filename).resolve()
+    if target.parent != OUTPUT_DIR.resolve() or not target.is_file():
+        raise HTTPException(status_code=404, detail=f"File not found in outputs: {filename}")
+    return target
+
+
+def _extract_single_frame(raw: dict[str, np.ndarray], frame: int) -> dict[str, np.ndarray]:
+    if "local_rot_mats" not in raw or "root_positions" not in raw:
+        raise HTTPException(
+            status_code=400,
+            detail="Pose .npz must contain 'local_rot_mats' and 'root_positions'.",
+        )
+    local_rot_mats = np.asarray(raw["local_rot_mats"])
+    root_positions = np.asarray(raw["root_positions"])
+
+    if local_rot_mats.ndim == 5 and root_positions.ndim == 3 and local_rot_mats.shape[0] == 1 and root_positions.shape[0] == 1:
+        local_rot_mats = local_rot_mats[0]
+        root_positions = root_positions[0]
+
+    if (
+        local_rot_mats.ndim != 4
+        or local_rot_mats.shape[-2:] != (3, 3)
+        or root_positions.ndim != 2
+        or root_positions.shape[-1] != 3
+        or local_rot_mats.shape[0] < 1
+        or local_rot_mats.shape[0] != root_positions.shape[0]
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid pose array shapes: local_rot_mats={local_rot_mats.shape}, "
+                f"root_positions={root_positions.shape}."
+            ),
+        )
+
+    num_frames = int(local_rot_mats.shape[0])
+    resolved_frame = frame + num_frames if frame < 0 else frame
+    if resolved_frame < 0 or resolved_frame >= num_frames:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Frame index {frame} out of range for motion with {num_frames} frames.",
+        )
+
+    result: dict[str, np.ndarray] = {
+        "local_rot_mats": local_rot_mats[resolved_frame : resolved_frame + 1].astype(np.float32),
+        "root_positions": root_positions[resolved_frame : resolved_frame + 1].astype(np.float32),
+    }
+    for key in ("posed_joints", "global_rot_mats"):
+        if key in raw:
+            arr = np.asarray(raw[key])
+            if arr.ndim >= 2 and arr.shape[0] == 1 and local_rot_mats is not raw["local_rot_mats"]:
+                arr = arr[0]
+            if arr.ndim >= 1 and arr.shape[0] == num_frames:
+                result[key] = arr[resolved_frame : resolved_frame + 1].astype(np.float32)
+    return result
+
+
+def _load_pose_ref(ref: Union[str, PoseRef]) -> tuple[np.ndarray, np.ndarray]:
+    if isinstance(ref, str):
+        name = _validate_pose_name(ref)
+        pose_path = (POSES_DIR / f"{name}.npz").resolve()
+        if pose_path.parent != POSES_DIR.resolve() or not pose_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Saved pose not found: {name}")
+        raw = load_kimodo_npz(str(pose_path))
+        single = _extract_single_frame(raw, 0)
+    else:
+        target = _validate_output_npz(ref.file)
+        raw = load_kimodo_npz(str(target))
+        single = _extract_single_frame(raw, ref.frame)
+    return single["local_rot_mats"], single["root_positions"]
+
+
+def _resolve_frame_indices(indices: list[int], total_frames: int) -> list[int]:
+    resolved: list[int] = []
+    for idx in indices:
+        r = idx + total_frames if idx < 0 else idx
+        if r < 0 or r >= total_frames:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Constraint frame index {idx} out of range for motion with {total_frames} frames.",
+            )
+        resolved.append(r)
+    return resolved
+
+
+def _resolve_prompts_and_frames(req: GenerateRequest, fps: float) -> tuple[list[str], list[int], int, int]:
+    if (req.prompt is None) == (req.prompts is None):
+        raise HTTPException(status_code=400, detail="Provide exactly one of 'prompt' or 'prompts'.")
+
+    raw_prompts = [req.prompt] if req.prompt is not None else list(req.prompts or [])
+    prompt_list = [p.strip() for p in raw_prompts]
+    if not prompt_list or any(not p for p in prompt_list):
+        raise HTTPException(status_code=400, detail="All prompts must be non-empty strings.")
+
+    duration_specs = sum(x is not None for x in (req.duration, req.durations, req.num_frames))
+    if duration_specs > 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide at most one of 'duration', 'durations', or 'num_frames'.",
+        )
+
+    if req.num_frames is not None:
+        if isinstance(req.num_frames, int):
+            frame_list = [req.num_frames] * len(prompt_list)
+        else:
+            frame_list = list(req.num_frames)
+            if len(frame_list) != len(prompt_list):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"len(num_frames)={len(frame_list)} must match len(prompts)={len(prompt_list)}.",
+                )
+        for f in frame_list:
+            if f < 1 or f > 450:
+                raise HTTPException(status_code=400, detail=f"Each frame count must be between 1 and 450, got {f}.")
+    elif req.durations is not None:
+        if len(req.durations) != len(prompt_list):
+            raise HTTPException(
+                status_code=400,
+                detail=f"len(durations)={len(req.durations)} must match len(prompts)={len(prompt_list)}.",
+            )
+        for d in req.durations:
+            if d < 0.5 or d > 15.0:
+                raise HTTPException(status_code=400, detail=f"Each duration must be between 0.5 and 15.0s, got {d}.")
+        frame_list = [max(1, int(round(d * fps))) for d in req.durations]
+    else:
+        d = req.duration if req.duration is not None else 3.0
+        frame_list = [max(1, int(round(d * fps)))] * len(prompt_list)
+
+    if req.multi_prompt:
+        if len(prompt_list) > 1 and req.num_transition_frames >= min(frame_list):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"num_transition_frames ({req.num_transition_frames}) must be less than "
+                    f"the shortest segment ({min(frame_list)} frames)."
+                ),
+            )
+        total_frames = sum(frame_list)
+        expected_batch = req.num_samples
+    else:
+        if len(prompt_list) > 1 and req.num_samples not in (1, len(prompt_list)):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"With multi_prompt=False and {len(prompt_list)} prompts, Kimodo generates one sample per prompt; "
+                    f"omit num_samples or set num_samples={len(prompt_list)}."
+                ),
+            )
+        total_frames = max(frame_list)
+        expected_batch = len(prompt_list) if len(prompt_list) > 1 else req.num_samples
+
+    return prompt_list, frame_list, total_frames, expected_batch
+
+
+def _resolve_cfg(
+    cfg_type: Optional[str],
+    cfg_weight: Optional[Union[float, list[float]]],
+) -> dict[str, Any]:
+    if cfg_type == "nocfg":
+        if cfg_weight is not None:
+            raise HTTPException(status_code=400, detail="cfg_weight cannot be set when cfg_type='nocfg'.")
+        return {"cfg_type": "nocfg"}
+
+    if cfg_type == "regular":
+        if isinstance(cfg_weight, list):
+            if len(cfg_weight) != 1:
+                raise HTTPException(status_code=400, detail="cfg_type='regular' requires a single float cfg_weight.")
+            weight = float(cfg_weight[0])
+        elif cfg_weight is not None:
+            weight = float(cfg_weight)
+        else:
+            raise HTTPException(status_code=400, detail="cfg_type='regular' requires cfg_weight.")
+        return {"cfg_type": "regular", "cfg_weight": weight}
+
+    if cfg_type == "separated":
+        if cfg_weight is None:
+            return {"cfg_type": "separated", "cfg_weight": [2.0, 2.0]}
+        if not isinstance(cfg_weight, list) or len(cfg_weight) != 2:
+            raise HTTPException(
+                status_code=400,
+                detail="cfg_type='separated' requires a 2-element list [text_weight, constraint_weight].",
+            )
+        return {"cfg_type": "separated", "cfg_weight": [float(cfg_weight[0]), float(cfg_weight[1])]}
+
+    if cfg_weight is None:
+        return {}
+    if isinstance(cfg_weight, (int, float)):
+        return {"cfg_type": "regular", "cfg_weight": float(cfg_weight)}
+    if isinstance(cfg_weight, list):
+        if len(cfg_weight) == 1:
+            return {"cfg_type": "regular", "cfg_weight": float(cfg_weight[0])}
+        if len(cfg_weight) == 2:
+            return {"cfg_type": "separated", "cfg_weight": [float(cfg_weight[0]), float(cfg_weight[1])]}
+    raise HTTPException(
+        status_code=400,
+        detail="cfg_weight must be a float (regular) or 2-element list [text_weight, constraint_weight] (separated).",
+    )
+
+
+def _fk_from_pose_entries(
+    model,
+    device: str,
+    entries: list[tuple[int, np.ndarray, np.ndarray]],
+) -> tuple[torch.device | str, torch.Tensor, torch.Tensor, torch.Tensor]:
+    skel_device = model.skeleton.neutral_joints.device if hasattr(model.skeleton, "neutral_joints") else device
+    indices = torch.tensor([e[0] for e in entries], dtype=torch.long, device=skel_device)
+    local_rot_mats_np = np.concatenate([e[1] for e in entries], axis=0)
+    root_positions_np = np.concatenate([e[2] for e in entries], axis=0)
+
+    local_rot_mats_t = torch.from_numpy(local_rot_mats_np).to(device=skel_device, dtype=torch.float32)
+    root_positions_t = torch.from_numpy(root_positions_np).to(device=skel_device, dtype=torch.float32)
+
+    try:
+        local_rot_mats_t = _convert_constraint_local_rots_to_skeleton(local_rot_mats_t, model.skeleton)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    global_rots, global_pos, _ = model.skeleton.fk(local_rot_mats_t, root_positions_t)
+    return skel_device, indices, global_pos, global_rots
+
+
+def _build_constraints(
+    model,
+    device: str,
+    total_frames: int,
+    start_pose: Optional[Union[str, PoseRef]],
+    end_pose: Optional[Union[str, PoseRef]],
+    constraints: Optional[list[ConstraintInput]],
+) -> list:
+    result: list = []
+
+    if start_pose is not None or end_pose is not None:
+        entries: list[tuple[int, np.ndarray, np.ndarray]] = []
+        if start_pose is not None:
+            lrm, rp = _load_pose_ref(start_pose)
+            entries.append((0, lrm, rp))
+        if end_pose is not None:
+            end_idx = total_frames - 1
+            if start_pose is not None and end_idx == 0:
+                raise HTTPException(status_code=400, detail="Cannot pin both start_pose and end_pose on a 1-frame motion.")
+            lrm, rp = _load_pose_ref(end_pose)
+            entries.append((end_idx, lrm, rp))
+
+        _, indices, global_pos, global_rots = _fk_from_pose_entries(model, device, entries)
+        result.append(
+            FullBodyConstraintSet(
+                model.skeleton,
+                frame_indices=indices,
+                global_joints_positions=global_pos,
+                global_joints_rots=global_rots,
+            ).to(device)
+        )
+
+    skel_device = model.skeleton.neutral_joints.device if hasattr(model.skeleton, "neutral_joints") else device
+    for item in constraints or []:
+        if isinstance(item, Root2DConstraint):
+            resolved = _resolve_frame_indices(item.frame_indices, total_frames)
+            if len(item.smooth_root_2d) != len(resolved):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"root2d: len(smooth_root_2d)={len(item.smooth_root_2d)} "
+                        f"must match len(frame_indices)={len(resolved)}."
+                    ),
+                )
+            for pt in item.smooth_root_2d:
+                if len(pt) not in (2, 3):
+                    raise HTTPException(status_code=400, detail="root2d: each smooth_root_2d point must have 2 or 3 values.")
+            if item.global_root_heading is not None and item.heading_angles is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="root2d: provide either 'global_root_heading' or 'heading_angles', not both.",
+                )
+
+            heading_t = None
+            if item.heading_angles is not None:
+                if len(item.heading_angles) != len(resolved):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"root2d: len(heading_angles)={len(item.heading_angles)} "
+                            f"must match len(frame_indices)={len(resolved)}."
+                        ),
+                    )
+                angles_t = torch.tensor(item.heading_angles, dtype=torch.float32, device=skel_device)
+                heading_t = torch.stack([torch.cos(angles_t), torch.sin(angles_t)], dim=-1)
+            elif item.global_root_heading is not None:
+                if len(item.global_root_heading) != len(resolved):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"root2d: len(global_root_heading)={len(item.global_root_heading)} "
+                            f"must match len(frame_indices)={len(resolved)}."
+                        ),
+                    )
+                for vec in item.global_root_heading:
+                    if len(vec) != 2:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="root2d: each global_root_heading entry must be [cos(theta), sin(theta)].",
+                        )
+                heading_t = torch.tensor(item.global_root_heading, dtype=torch.float32, device=skel_device)
+
+            result.append(
+                Root2DConstraintSet(
+                    model.skeleton,
+                    frame_indices=torch.tensor(resolved, dtype=torch.long, device=skel_device),
+                    smooth_root_2d=torch.tensor(item.smooth_root_2d, dtype=torch.float32, device=skel_device),
+                    global_root_heading=heading_t,
+                ).to(device)
+            )
+            continue
+
+        # FullBodyConstraint or EndEffectorConstraint
+        extra_kwargs: dict[str, Any] = {}
+        if item.type == "end-effector":
+            if not item.joint_names:
+                raise HTTPException(status_code=400, detail="end-effector constraint requires non-empty 'joint_names'.")
+            unknown = [j for j in item.joint_names if j not in model.skeleton.bone_index]
+            if unknown:
+                raise HTTPException(status_code=400, detail=f"Unknown joint_names for skeleton: {unknown}")
+            extra_kwargs["joint_names"] = item.joint_names
+
+        has_keyframes = item.keyframes is not None
+        has_native = (
+            item.frame_indices is not None
+            and item.local_joints_rot is not None
+            and item.root_positions is not None
+        )
+        if has_keyframes == has_native:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{item.type}: provide either 'keyframes' OR native "
+                    "('frame_indices', 'local_joints_rot', 'root_positions')."
+                ),
+            )
+
+        cls = TYPE_TO_CLASS[item.type]
+        if has_keyframes:
+            if not item.keyframes:
+                raise HTTPException(status_code=400, detail=f"{item.type}: 'keyframes' must not be empty.")
+            resolved = _resolve_frame_indices([kf.frame for kf in item.keyframes], total_frames)
+            entries = []
+            for frame_idx, kf in zip(resolved, item.keyframes):
+                lrm, rp = _load_pose_ref(kf.pose)
+                entries.append((frame_idx, lrm, rp))
+
+            _, indices_t, global_pos, global_rots = _fk_from_pose_entries(model, device, entries)
+            smooth_root_2d_t = None
+            if any(kf.smooth_root_2d is not None for kf in item.keyframes):
+                fallback_root = global_pos[:, model.skeleton.root_idx, [0, 2]]
+                rows = []
+                for idx, kf in enumerate(item.keyframes):
+                    if kf.smooth_root_2d is not None:
+                        if len(kf.smooth_root_2d) != 2:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"{item.type}: keyframe smooth_root_2d must have 2 values [x, z].",
+                            )
+                        rows.append(torch.tensor(kf.smooth_root_2d, dtype=torch.float32, device=skel_device))
+                    else:
+                        rows.append(fallback_root[idx])
+                smooth_root_2d_t = torch.stack(rows, dim=0)
+
+            try:
+                c_obj = cls(
+                    model.skeleton,
+                    frame_indices=indices_t,
+                    global_joints_positions=global_pos,
+                    global_joints_rots=global_rots,
+                    smooth_root_2d=smooth_root_2d_t,
+                    **extra_kwargs,
+                ).to(device)
+            except (ValueError, RuntimeError, AssertionError) as exc:
+                raise HTTPException(status_code=400, detail=f"{item.type}: {exc}") from exc
+            result.append(c_obj)
+        else:
+            assert item.frame_indices is not None
+            assert item.local_joints_rot is not None
+            assert item.root_positions is not None
+            resolved = _resolve_frame_indices(item.frame_indices, total_frames)
+            if len(item.local_joints_rot) != len(resolved) or len(item.root_positions) != len(resolved):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{item.type}: local_joints_rot and root_positions lengths must match frame_indices.",
+                )
+            if item.smooth_root_2d is not None and len(item.smooth_root_2d) != len(resolved):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{item.type}: smooth_root_2d length must match frame_indices.",
+                )
+            dico: dict[str, Any] = {
+                "type": item.type,
+                "frame_indices": resolved,
+                "local_joints_rot": item.local_joints_rot,
+                "root_positions": item.root_positions,
+            }
+            if item.smooth_root_2d is not None:
+                dico["smooth_root_2d"] = item.smooth_root_2d
+            if item.type == "end-effector":
+                dico["joint_names"] = item.joint_names
+            try:
+                c_obj = cls.from_dict(model.skeleton, dico).to(device)
+            except (ValueError, RuntimeError, KeyError, AssertionError) as exc:
+                raise HTTPException(status_code=400, detail=f"{item.type}: {exc}") from exc
+            result.append(c_obj)
+
+    return result
 
 
 def _get_output_skeleton(model, device: str):
@@ -156,6 +737,7 @@ def health():
         "num_joints": int(model.skeleton.nbjoints) if model is not None else None,
         "vram_allocated_mb": round(alloc_mb, 1),
         "vram_total_mb": round(total_mb, 1),
+        "available_models": list(AVAILABLE_MODELS),
     }
 
 
@@ -173,6 +755,12 @@ def skeleton_info():
         "root_idx": int(sk.root_idx),
         "joint_names": joint_names,
         "joint_parents": joint_parents,
+        "constraint_types": list(TYPE_TO_CLASS.keys()),
+        "end_effector_presets": {
+            k: list(cls.joint_names)
+            for k, cls in TYPE_TO_CLASS.items()
+            if hasattr(cls, "joint_names")
+        },
     }
 
 
@@ -195,6 +783,124 @@ def download_file(filename: str):
     return FileResponse(path=target, media_type=media_type, filename=target.name)
 
 
+@app.get("/poses")
+def list_poses():
+    poses = [
+        {"name": p.stem, "file": p.name}
+        for p in sorted(POSES_DIR.iterdir(), key=lambda path: path.stem)
+        if p.is_file() and p.suffix == ".npz"
+    ]
+    return {"poses_dir": str(POSES_DIR), "poses": poses}
+
+
+@app.post("/poses")
+def save_pose(req: SavePoseRequest):
+    name = _validate_pose_name(req.name)
+    source_path = _validate_output_npz(req.file)
+    raw = load_kimodo_npz(str(source_path))
+    single = _extract_single_frame(raw, req.frame)
+    target = POSES_DIR / f"{name}.npz"
+    save_kimodo_npz(str(target), single)
+    return {
+        "name": name,
+        "file": target.name,
+        "source_file": req.file,
+        "frame": req.frame,
+        "num_joints": int(single["local_rot_mats"].shape[1]),
+    }
+
+
+@app.post("/poses/upload")
+async def upload_pose(
+    name: str = Form(...),
+    file: UploadFile = File(...),
+    frame: int = Form(0),
+):
+    valid_name = _validate_pose_name(name)
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    try:
+        with np.load(io.BytesIO(data), allow_pickle=False) as npz:
+            raw = {k: np.asarray(npz[k]) for k in npz.files}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid .npz file: {exc}") from exc
+
+    single = _extract_single_frame(raw, frame)
+    target = POSES_DIR / f"{valid_name}.npz"
+    save_kimodo_npz(str(target), single)
+    return {
+        "name": valid_name,
+        "file": target.name,
+        "frame": frame,
+        "num_joints": int(single["local_rot_mats"].shape[1]),
+    }
+
+
+@app.delete("/poses/{name}")
+def delete_pose(name: str):
+    valid_name = _validate_pose_name(name)
+    target = (POSES_DIR / f"{valid_name}.npz").resolve()
+    if target.parent != POSES_DIR.resolve() or not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Saved pose not found: {valid_name}")
+    target.unlink()
+    return {"deleted": valid_name}
+
+
+def _slice_sample(output: dict[str, Any], index: int, batch_size: int) -> dict[str, Any]:
+    return {
+        k: (v[index] if hasattr(v, "shape") and len(v.shape) > 0 and v.shape[0] == batch_size else v)
+        for k, v in output.items()
+    }
+
+
+def _save_sample_files(
+    output: dict[str, Any],
+    index: int,
+    batch_size: int,
+    stem: str,
+    model,
+    sk,
+    device: str,
+    standard_tpose: bool,
+) -> tuple[str, str]:
+    bvh_name = f"{stem}.bvh"
+    npz_name = f"{stem}.npz"
+    joints_pos = torch.from_numpy(output["posed_joints"][index]).to(device)
+    joints_rot = torch.from_numpy(output["global_rot_mats"][index]).to(device)
+    local_rot_mats = global_rots_to_local_rots(joints_rot, sk)
+    root_positions = joints_pos[:, sk.root_idx, :]
+    save_motion_bvh(
+        str(OUTPUT_DIR / bvh_name),
+        local_rot_mats,
+        root_positions,
+        skeleton=sk,
+        fps=model.fps,
+        standard_tpose=standard_tpose,
+    )
+    save_kimodo_npz(str(OUTPUT_DIR / npz_name), _slice_sample(output, index, batch_size))
+    return bvh_name, npz_name
+
+
+def _build_json_sample(output: dict[str, Any], index: int) -> dict[str, Any]:
+    local_rots = output["local_rot_mats"][index]
+    quats_xyzw = Rotation.from_matrix(local_rots.reshape(-1, 3, 3)).as_quat().reshape(
+        local_rots.shape[0], local_rots.shape[1], 4
+    )
+    sample: dict[str, Any] = {
+        "num_frames": int(local_rots.shape[0]),
+        "root_positions": np.round(output["root_positions"][index], 5).tolist(),
+        "posed_joints": np.round(output["posed_joints"][index], 5).tolist(),
+        "local_rot_quats_xyzw": np.round(quats_xyzw, 5).tolist(),
+        "foot_contacts": output["foot_contacts"][index].tolist(),
+    }
+    if "smooth_root_pos" in output:
+        sample["smooth_root_pos"] = np.round(output["smooth_root_pos"][index], 5).tolist()
+    if "global_root_heading" in output:
+        sample["global_root_heading"] = np.round(output["global_root_heading"][index], 5).tolist()
+    return sample
+
+
 @app.post("/generate")
 def generate(req: GenerateRequest, request: Request):
     model = _STATE["model"]
@@ -202,69 +908,127 @@ def generate(req: GenerateRequest, request: Request):
         raise HTTPException(status_code=503, detail="Model is still loading.")
 
     device = _STATE["device"]
-    num_frames = [max(1, int(round(req.duration * model.fps)))]
+    prompt_list, frame_list, total_frames, expected_batch = _resolve_prompts_and_frames(req, float(model.fps))
+    cfg_kwargs = _resolve_cfg(req.cfg_type, req.cfg_weight)
+
+    if expected_batch > 1 and req.format in ("bvh", "npz"):
+        raise HTTPException(
+            status_code=400,
+            detail="Use format='links' or format='json' when generating multiple samples.",
+        )
+
+    first_heading_t = None
+    if req.first_heading_angle is not None:
+        if isinstance(req.first_heading_angle, list):
+            if len(req.first_heading_angle) != expected_batch:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"len(first_heading_angle)={len(req.first_heading_angle)} must match batch size {expected_batch}.",
+                )
+            first_heading_t = torch.tensor(req.first_heading_angle, dtype=torch.float32, device=device)
+        else:
+            first_heading_t = torch.tensor(float(req.first_heading_angle), dtype=torch.float32, device=device)
 
     with _STATE["lock"]:
+        constraint_lst = _build_constraints(
+            model,
+            device,
+            total_frames,
+            req.start_pose,
+            req.end_pose,
+            req.constraints,
+        )
         t0 = time.perf_counter()
         if req.seed is not None:
             seed_everything(req.seed)
 
         use_postprocess = False if "g1" in (_STATE["resolved_model"] or "") else req.post_processing
+        model_kwargs: dict[str, Any] = {
+            "constraint_lst": constraint_lst,
+            "num_denoising_steps": req.diffusion_steps,
+            "num_transition_frames": req.num_transition_frames,
+            "post_processing": use_postprocess,
+            "root_margin": req.root_margin,
+            "return_numpy": True,
+            **cfg_kwargs,
+        }
+        if first_heading_t is not None:
+            model_kwargs["first_heading_angle"] = first_heading_t
+
+        if req.multi_prompt:
+            model_kwargs["multi_prompt"] = True
+            model_kwargs["num_samples"] = req.num_samples
+            call_prompts: Union[str, list[str]] = prompt_list
+            call_frames: Union[int, list[int]] = frame_list
+        elif len(prompt_list) == 1:
+            model_kwargs["multi_prompt"] = False
+            model_kwargs["num_samples"] = req.num_samples
+            call_prompts = prompt_list[0]
+            call_frames = frame_list[0]
+        else:
+            model_kwargs["multi_prompt"] = False
+            call_prompts = prompt_list
+            call_frames = frame_list
+
         output = model(
-            [req.prompt],
-            num_frames,
-            constraint_lst=[],
-            num_denoising_steps=req.diffusion_steps,
-            num_samples=1,
-            multi_prompt=True,
-            num_transition_frames=5,
-            post_processing=use_postprocess,
-            return_numpy=True,
+            call_prompts,
+            call_frames,
+            **model_kwargs,
         )
         _sync_device(device)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     headers = {"X-Generation-Time-Ms": f"{elapsed_ms:.1f}"}
+    batch_size = int(output["posed_joints"].shape[0])
+    primary_prompt = prompt_list[0] if len(prompt_list) == 1 else " | ".join(prompt_list)
 
     if req.format == "links":
         stem = re.sub(r"[^a-zA-Z0-9_-]", "_", req.filename) if req.filename else ""
         if not stem:
             stem = f"motion_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-        bvh_name = f"{stem}.bvh"
-        npz_name = f"{stem}.npz"
-        bvh_path = OUTPUT_DIR / bvh_name
-        npz_path = OUTPUT_DIR / npz_name
-
         sk = _get_output_skeleton(model, device)
-        joints_pos = torch.from_numpy(output["posed_joints"][0]).to(device)
-        joints_rot = torch.from_numpy(output["global_rot_mats"][0]).to(device)
-        local_rot_mats = global_rots_to_local_rots(joints_rot, sk)
-        root_positions = joints_pos[:, sk.root_idx, :]
-        save_motion_bvh(
-            str(bvh_path),
-            local_rot_mats,
-            root_positions,
-            skeleton=sk,
-            fps=model.fps,
-            standard_tpose=req.bvh_standard_tpose,
-        )
-        single = {
-            k: (v[0] if hasattr(v, "shape") and len(v.shape) > 0 and v.shape[0] == 1 else v)
-            for k, v in output.items()
-        }
-        save_kimodo_npz(str(npz_path), single)
-
         base = str(request.base_url).rstrip("/")
+
+        if batch_size == 1:
+            bvh_name, npz_name = _save_sample_files(
+                output, 0, batch_size, stem, model, sk, device, req.bvh_standard_tpose
+            )
+            return {
+                "id": stem,
+                "prompt": primary_prompt,
+                "fps": float(model.fps),
+                "num_frames": int(output["posed_joints"].shape[1]),
+                "generation_time_ms": round(elapsed_ms, 1),
+                "bvh_url": f"{base}/files/{bvh_name}",
+                "npz_url": f"{base}/files/{npz_name}",
+                "local_bvh": bvh_name,
+                "local_npz": npz_name,
+            }
+
+        samples = []
+        for idx in range(batch_size):
+            sample_stem = f"{stem}_{idx}"
+            bvh_name, npz_name = _save_sample_files(
+                output, idx, batch_size, sample_stem, model, sk, device, req.bvh_standard_tpose
+            )
+            samples.append(
+                {
+                    "sample_index": idx,
+                    "id": sample_stem,
+                    "num_frames": int(output["posed_joints"].shape[1]),
+                    "bvh_url": f"{base}/files/{bvh_name}",
+                    "npz_url": f"{base}/files/{npz_name}",
+                    "local_bvh": bvh_name,
+                    "local_npz": npz_name,
+                }
+            )
         return {
             "id": stem,
-            "prompt": req.prompt,
+            "prompts": prompt_list,
             "fps": float(model.fps),
-            "num_frames": int(output["posed_joints"].shape[1]),
+            "num_samples": batch_size,
             "generation_time_ms": round(elapsed_ms, 1),
-            "bvh_url": f"{base}/files/{bvh_name}",
-            "npz_url": f"{base}/files/{npz_name}",
-            "local_bvh": bvh_name,
-            "local_npz": npz_name,
+            "samples": samples,
         }
 
     if req.format == "bvh":
@@ -293,10 +1057,7 @@ def generate(req: GenerateRequest, request: Request):
         return Response(content=data, media_type="text/plain; charset=utf-8", headers=headers)
 
     if req.format == "npz":
-        single = {
-            k: (v[0] if hasattr(v, "shape") and len(v.shape) > 0 and v.shape[0] == 1 else v)
-            for k, v in output.items()
-        }
+        single = _slice_sample(output, 0, batch_size)
         with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as tmp:
             tmp_path = tmp.name
         try:
@@ -310,22 +1071,27 @@ def generate(req: GenerateRequest, request: Request):
         return Response(content=data, media_type="application/octet-stream", headers=headers)
 
     sk = _get_output_skeleton(model, device)
-    local_rots = output["local_rot_mats"][0]
-    quats_xyzw = Rotation.from_matrix(local_rots.reshape(-1, 3, 3)).as_quat().reshape(
-        local_rots.shape[0], local_rots.shape[1], 4
-    )
     joint_names = list(getattr(sk, "bone_order_names", []))
+    joint_parents = [int(p) for p in sk.joint_parents.tolist()]
+    if batch_size == 1:
+        sample = _build_json_sample(output, 0)
+        return {
+            "prompt": primary_prompt,
+            "fps": float(model.fps),
+            "generation_time_ms": round(elapsed_ms, 1),
+            "joint_names": joint_names,
+            "joint_parents": joint_parents,
+            **sample,
+        }
+
     return {
-        "prompt": req.prompt,
+        "prompts": prompt_list,
         "fps": float(model.fps),
-        "num_frames": int(local_rots.shape[0]),
+        "num_samples": batch_size,
         "generation_time_ms": round(elapsed_ms, 1),
         "joint_names": joint_names,
-        "joint_parents": [int(p) for p in sk.joint_parents.tolist()],
-        "root_positions": np.round(output["root_positions"][0], 5).tolist(),
-        "posed_joints": np.round(output["posed_joints"][0], 5).tolist(),
-        "local_rot_quats_xyzw": np.round(quats_xyzw, 5).tolist(),
-        "foot_contacts": output["foot_contacts"][0].tolist(),
+        "joint_parents": joint_parents,
+        "samples": [{"sample_index": idx, **_build_json_sample(output, idx)} for idx in range(batch_size)],
     }
 
 

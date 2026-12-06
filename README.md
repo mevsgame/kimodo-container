@@ -78,13 +78,16 @@ docker compose --profile cuda up
 
 ## 4. Using the Web API
 
+> **Full API Reference:** See **[API.md](API.md)** for complete schemas and examples covering 2D root trajectories (`root2d`), arbitrary-frame full-body & limb keyframes, multi-prompt stitching, batch sampling, and classifier-free guidance modes.
+
 Once `./kimodo-ctl serve` (or `docker compose --profile cuda up`) is running:
 
 - **Swagger UI:** `http://127.0.0.1:8000/docs`
 - **Health & VRAM:** `GET http://127.0.0.1:8000/health`
-- **Skeleton metadata:** `GET http://127.0.0.1:8000/skeleton`
+- **Skeleton & constraint metadata:** `GET http://127.0.0.1:8000/skeleton`
 - **List generated files:** `GET http://127.0.0.1:8000/files`
 - **Download a generated file:** `GET http://127.0.0.1:8000/files/<filename>`
+- **List / save / upload / delete reference poses:** `GET /poses`, `POST /poses`, `POST /poses/upload`, `DELETE /poses/{name}`
 
 ### Generate Motion (`POST /generate`)
 
@@ -119,6 +122,35 @@ Supported `"format"` values:
 
 ### Importing into Blender
 Open Blender → **File → Import → Motion Capture (.bvh)** → select the downloaded `.bvh` (30 fps).
+
+### Start / End Reference Poses
+You can pin a canonical idle pose at frame `0` (`start_pose`) and/or the final frame (`end_pose`) of `/generate`:
+
+1. **Save a pose from an existing generated `.npz`** in `./data/outputs`:
+   ```bash
+   curl -s -X POST http://127.0.0.1:8000/poses \
+     -H "Content-Type: application/json" \
+     -d '{"name": "relaxed_idle", "file": "motion_1796551200_a1b2c3.npz", "frame": 15}'
+   ```
+2. **Or upload a `.npz` pose from another machine**:
+   ```bash
+   curl -s -X POST http://127.0.0.1:8000/poses/upload \
+     -F "name=relaxed_idle" \
+     -F "frame=0" \
+     -F "file=@relaxed_idle.npz"
+   ```
+3. **Generate with `start_pose` / `end_pose`** (by saved name, or inline `{"file": "...", "frame": 15}`):
+   ```bash
+   curl -s -X POST http://127.0.0.1:8000/generate \
+     -H "Content-Type: application/json" \
+     -d '{
+       "prompt": "a person waves with their right hand",
+       "duration": 3.0,
+       "start_pose": "relaxed_idle",
+       "end_pose": "relaxed_idle"
+     }'
+   ```
+   Optionally pass `"cfg_weight": [2.0, 2.5]` to tune `[text_weight, constraint_weight]`.
 
 ---
 
