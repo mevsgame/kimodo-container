@@ -15,6 +15,8 @@ from xpu_cuda_shim import install_xpu_cuda_shim, patch_tensor_factories
 install_xpu_cuda_shim()
 import kimodo  # noqa: E402, F401
 patch_tensor_factories()
+from kimodo_patches import install_kimodo_patches  # noqa: E402
+install_kimodo_patches()
 
 from int8_text_encoder import (  # noqa: E402
     DEFAULT_INT8_CACHE_DIR,
