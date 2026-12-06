@@ -115,6 +115,78 @@ def _patch_short_clip_smooth_root() -> None:
     smooth_root.smooth_signal = _smooth_signal
 
 
+def _patch_empty_constraint_crops() -> None:
+    """Make constraint sets with no frames contribute nothing to conditioning.
+
+    In multi_prompt=True generation every constraint is crop_move()d into each
+    segment's frame window. A segment that holds none of a constraint's frames
+    gets an empty set, whose update_constraints() appends zero-length tensors;
+    ConditionWriters.write_frames() then fails with "cannot reshape tensor of
+    0 elements into shape [0, -1]". An empty set constrains nothing, so skip it.
+    """
+    from kimodo.constraints import (
+        EndEffectorConstraintSet,
+        FullBodyConstraintSet,
+        Root2DConstraintSet,
+    )
+
+    # Subclasses (Left/Right Hand/Foot) inherit EndEffectorConstraintSet's method.
+    for cls in (Root2DConstraintSet, FullBodyConstraintSet, EndEffectorConstraintSet):
+        orig_update = cls.update_constraints
+
+        def _make(orig):
+            @functools.wraps(orig)
+            def _update_constraints(self, data_dict, index_dict):
+                if len(self.frame_indices) == 0:
+                    return
+                orig(self, data_dict, index_dict)
+
+            return _update_constraints
+
+        cls.update_constraints = _make(orig_update)
+
+
+def _patch_single_frame_velocity() -> None:
+    """Return zero velocity for 1-frame motions in compute_vel_xyz.
+
+    Upstream pads the [B, T-1, J, 3] finite differences with velocity[:, 0],
+    which raises IndexError when T == 1 (num_frames=1 requests). A single frame
+    has no motion, so its velocity is zero. The function is imported by name into
+    several modules, so every reference is rebound.
+    """
+    import importlib
+    import sys
+
+    import torch
+
+    import kimodo.motion_rep.feature_utils as feature_utils
+
+    orig = feature_utils.compute_vel_xyz
+
+    @functools.wraps(orig)
+    def _compute_vel_xyz(positions, fps, lengths=None):
+        # positions: [..., T, J, 3]
+        if isinstance(positions, torch.Tensor) and positions.ndim >= 3 and positions.shape[-3] == 1:
+            return torch.zeros_like(positions)
+        return orig(positions, fps, lengths=lengths)
+
+    for name in (
+        "kimodo.motion_rep.reps.base",
+        "kimodo.motion_rep.reps.kimodo_motionrep",
+        "kimodo.motion_rep.reps.tmr_motionrep",
+        "kimodo.motion_rep.reps.ardy_motionrep",
+        "kimodo.exports.motion_io",
+        "kimodo.metrics.foot_skate",
+    ):
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            continue
+    for module in list(sys.modules.values()):
+        if getattr(module, "compute_vel_xyz", None) is orig:
+            module.compute_vel_xyz = _compute_vel_xyz
+
+
 def install_kimodo_patches() -> None:
     """Install all runtime patches for upstream Kimodo bugs (idempotent)."""
     global _PATCHED
@@ -122,4 +194,6 @@ def install_kimodo_patches() -> None:
         return
     _patch_end_effector_constraint_device()
     _patch_short_clip_smooth_root()
+    _patch_empty_constraint_crops()
+    _patch_single_frame_velocity()
     _PATCHED = True
