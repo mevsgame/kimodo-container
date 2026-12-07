@@ -1378,3 +1378,83 @@ def test_int8_cache_exists_rejects_truncated_zip_without_data0(tmp_path):
         zf.writestr("int8_state_dict/data.pkl", b"header")
         zf.writestr("int8_state_dict/data/0", b"tensor-bytes")
     assert mod.int8_cache_exists(tmp_path)
+
+
+def test_auto_deduced_mode_and_promptless_pose_conditioned(env):
+    # Upload a pose for promptless pose-conditioned generation.
+    buf = io.BytesIO()
+    np.savez(
+        buf,
+        posed_joints=np.zeros((1, 77, 3), dtype=np.float32),
+        root_positions=np.zeros((1, 3), dtype=np.float32),
+        local_rot_mats=np.broadcast_to(np.eye(3, dtype=np.float32), (1, 77, 3, 3)).copy(),
+    )
+    up = env["client"].post(
+        "/poses/upload",
+        data={"name": "promptless_pose", "frame": "0"},
+        files={"file": ("pose.npz", buf.getvalue(), "application/octet-stream")},
+    )
+    assert up.status_code == 200
+
+    # 1. Explicit pose_conditioned without prompt succeeds and zeroes text_cfg under separated CFG.
+    r_explicit = env["client"].post(
+        "/generate",
+        json={
+            "mode": "pose_conditioned",
+            "num_frames": 30,
+            "start_pose": "promptless_pose",
+            "end_pose": "promptless_pose",
+            "cfg_type": "separated",
+            "cfg_weight": [2.0, 3.5],
+            "format": "npz",
+        },
+    )
+    assert r_explicit.status_code == 200
+    _assert_uniform_headers(r_explicit, expected_frames=30)
+    call_explicit = env["model"].calls[-1]
+    assert call_explicit["prompts"] == ""
+    assert call_explicit["num_frames"] == 30
+    assert call_explicit["kwargs"]["cfg_type"] == "separated"
+    assert call_explicit["kwargs"]["cfg_weight"] == [0.0, 3.5]
+
+    # 2. Omitted mode with constraints deduces pose_conditioned and allows promptless generation.
+    r_deduced = env["client"].post(
+        "/generate",
+        json={
+            "num_frames": 25,
+            "constraints": [
+                {
+                    "type": "root2d",
+                    "frame_indices": [0, 24],
+                    "smooth_root_2d": [[0.0, 0.0], [0.0, 2.0]],
+                }
+            ],
+            "cfg_type": "separated",
+            "cfg_weight": [2.5, 1.5],
+            "format": "npz",
+        },
+    )
+    assert r_deduced.status_code == 200
+    _assert_uniform_headers(r_deduced, expected_frames=25)
+    call_deduced = env["model"].calls[-1]
+    assert call_deduced["prompts"] == ""
+    assert call_deduced["kwargs"]["cfg_weight"] == [0.0, 1.5]
+
+    # 3. Promptless request without conditioning is rejected (400).
+    r_no_cond = env["client"].post(
+        "/generate",
+        json={"num_frames": 30, "format": "npz"},
+    )
+    assert r_no_cond.status_code == 400
+
+    # 4. Explicit text_to_motion without prompt is rejected even when poses are provided.
+    r_t2m = env["client"].post(
+        "/generate",
+        json={
+            "mode": "text_to_motion",
+            "num_frames": 30,
+            "start_pose": "promptless_pose",
+            "format": "npz",
+        },
+    )
+    assert r_t2m.status_code == 400

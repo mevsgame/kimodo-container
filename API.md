@@ -160,8 +160,8 @@ List all saved poses or delete one by name.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `mode` | `"text_to_motion" \| "pose_conditioned"` | `"text_to_motion"` | Generation mode (unsupported modes return HTTP `400` with `unsupported_feature: "mode"`) |
-| `prompt` | `string` | `null` | Single text prompt (provide either `prompt` or `prompts`) |
+| `mode` | `"text_to_motion" \| "pose_conditioned"` | auto | Generation mode; when omitted, automatically deduced as `"pose_conditioned"` if `start_pose`, `end_pose`, `constraints`, or `first_heading_angle` is supplied, else `"text_to_motion"` (unsupported modes return HTTP `400` with `unsupported_feature: "mode"`) |
+| `prompt` | `string` | `null` | Single text prompt (provide either `prompt` or `prompts`; optional in `pose_conditioned` mode when poses or constraints are supplied, in which case `text_cfg` is zeroed under separated CFG) |
 | `prompts` | `string[]` | `null` | Multiple prompts (sequential segments if `multi_prompt=true`, or independent batch if `multi_prompt=false`) |
 | `duration` | `float` (`0.5–15.0`) | `3.0` | Duration in seconds (provide at most one of `duration`, `durations`, `num_frames`) |
 | `durations` | `float[]` | `null` | Per-prompt durations in seconds (length must match `prompts`) |

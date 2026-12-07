@@ -587,7 +587,24 @@ def _resolve_frame_indices(indices: list[int], total_frames: int) -> list[int]:
 
 
 def _resolve_generate_options(req: GenerateRequest) -> dict[str, Any]:
-    mode = req.mode if req.mode is not None else CAPABILITIES["default_mode"]
+    opts = req.options or {}
+    first_heading_angle = (
+        req.first_heading_angle if req.first_heading_angle is not None else opts.get("first_heading_angle")
+    )
+    has_conditioning = (
+        req.start_pose is not None
+        or req.end_pose is not None
+        or bool(req.constraints)
+        or (first_heading_angle is not None)
+    )
+
+    if req.mode is not None:
+        mode = req.mode
+    elif has_conditioning:
+        mode = "pose_conditioned"
+    else:
+        mode = CAPABILITIES["default_mode"]
+
     if mode not in CAPABILITIES["modes"]:
         raise UnsupportedFeatureError(
             "mode",
@@ -626,7 +643,6 @@ def _resolve_generate_options(req: GenerateRequest) -> dict[str, Any]:
     cfg_weight = req.cfg_weight if req.cfg_weight is not None else req.cfg_scale
     post_processing = True if req.post_processing is None else req.post_processing
 
-    opts = req.options or {}
     cfg_type = req.cfg_type if req.cfg_type is not None else opts.get("cfg_type")
     if cfg_type is not None and cfg_type not in ("separated", "regular", "nocfg"):
         raise HTTPException(
@@ -640,10 +656,6 @@ def _resolve_generate_options(req: GenerateRequest) -> dict[str, Any]:
     root_margin = float(raw_root_margin)
     if root_margin < 0.0 or root_margin > 2.0:
         raise HTTPException(status_code=400, detail=f"root_margin must be between 0.0 and 2.0, got {root_margin}.")
-
-    first_heading_angle = (
-        req.first_heading_angle if req.first_heading_angle is not None else opts.get("first_heading_angle")
-    )
 
     multi_prompt = req.multi_prompt if req.multi_prompt is not None else opts.get("multi_prompt", True)
     if not isinstance(multi_prompt, bool):
@@ -674,6 +686,7 @@ def _resolve_generate_options(req: GenerateRequest) -> dict[str, Any]:
 
     return {
         "mode": mode,
+        "has_conditioning": has_conditioning,
         "steps": steps,
         "cfg_type": cfg_type,
         "cfg_weight": cfg_weight,
@@ -693,14 +706,27 @@ def _resolve_prompts_and_frames(
     *,
     multi_prompt: bool = True,
     num_transition_frames: int = 5,
-) -> tuple[list[str], list[int], int, int]:
-    if (req.prompt is None) == (req.prompts is None):
-        raise HTTPException(status_code=400, detail="Provide exactly one of 'prompt' or 'prompts'.")
+    mode: str = "text_to_motion",
+    has_conditioning: bool = False,
+) -> tuple[list[str], list[int], int, int, bool]:
+    if req.prompt is not None and req.prompts is not None:
+        raise HTTPException(status_code=400, detail="Provide at most one of 'prompt' or 'prompts'.")
 
-    raw_prompts = [req.prompt] if req.prompt is not None else list(req.prompts or [])
-    prompt_list = [p.strip() for p in raw_prompts]
-    if not prompt_list or any(not p for p in prompt_list):
-        raise HTTPException(status_code=400, detail="All prompts must be non-empty strings.")
+    is_promptless = False
+    if req.prompt is None and req.prompts is None:
+        if mode == "pose_conditioned" and has_conditioning:
+            prompt_list = [""]
+            is_promptless = True
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide 'prompt' or 'prompts' (or poses/constraints for pose_conditioned generation).",
+            )
+    else:
+        raw_prompts = [req.prompt] if req.prompt is not None else list(req.prompts or [])
+        prompt_list = [p.strip() for p in raw_prompts]
+        if not prompt_list or any(not p for p in prompt_list):
+            raise HTTPException(status_code=400, detail="All prompts must be non-empty strings.")
 
     duration_specs = sum(x is not None for x in (req.duration, req.durations, req.num_frames))
     if duration_specs > 1:
@@ -759,12 +785,14 @@ def _resolve_prompts_and_frames(
         total_frames = max(frame_list)
         expected_batch = len(prompt_list) if len(prompt_list) > 1 else req.num_samples
 
-    return prompt_list, frame_list, total_frames, expected_batch
+    return prompt_list, frame_list, total_frames, expected_batch, is_promptless
 
 
 def _resolve_cfg(
     cfg_type: Optional[str],
     cfg_weight: Optional[Union[float, list[float]]],
+    *,
+    is_promptless: bool = False,
 ) -> dict[str, Any]:
     if cfg_type == "nocfg":
         if cfg_weight is not None:
@@ -784,13 +812,17 @@ def _resolve_cfg(
 
     if cfg_type == "separated":
         if cfg_weight is None:
-            return {"cfg_type": "separated", "cfg_weight": [2.0, 2.0]}
-        if not isinstance(cfg_weight, list) or len(cfg_weight) != 2:
+            weights = [2.0, 2.0]
+        elif not isinstance(cfg_weight, list) or len(cfg_weight) != 2:
             raise HTTPException(
                 status_code=400,
                 detail="cfg_type='separated' requires a 2-element list [text_weight, constraint_weight].",
             )
-        return {"cfg_type": "separated", "cfg_weight": [float(cfg_weight[0]), float(cfg_weight[1])]}
+        else:
+            weights = [float(cfg_weight[0]), float(cfg_weight[1])]
+        if is_promptless:
+            weights[0] = 0.0
+        return {"cfg_type": "separated", "cfg_weight": weights}
 
     if cfg_weight is None:
         return {}
@@ -800,7 +832,10 @@ def _resolve_cfg(
         if len(cfg_weight) == 1:
             return {"cfg_type": "regular", "cfg_weight": float(cfg_weight[0])}
         if len(cfg_weight) == 2:
-            return {"cfg_type": "separated", "cfg_weight": [float(cfg_weight[0]), float(cfg_weight[1])]}
+            weights = [float(cfg_weight[0]), float(cfg_weight[1])]
+            if is_promptless:
+                weights[0] = 0.0
+            return {"cfg_type": "separated", "cfg_weight": weights}
     raise HTTPException(
         status_code=400,
         detail="cfg_weight must be a float (regular) or 2-element list [text_weight, constraint_weight] (separated).",
@@ -1453,13 +1488,15 @@ def generate(req: GenerateRequest, request: Request):
 
     opts = _resolve_generate_options(req)
     device = _STATE["device"]
-    prompt_list, frame_list, total_frames, expected_batch = _resolve_prompts_and_frames(
+    prompt_list, frame_list, total_frames, expected_batch, is_promptless = _resolve_prompts_and_frames(
         req,
         float(model.fps),
         multi_prompt=opts["multi_prompt"],
         num_transition_frames=opts["num_transition_frames"],
+        mode=opts["mode"],
+        has_conditioning=opts["has_conditioning"],
     )
-    cfg_kwargs = _resolve_cfg(opts["cfg_type"], opts["cfg_weight"])
+    cfg_kwargs = _resolve_cfg(opts["cfg_type"], opts["cfg_weight"], is_promptless=is_promptless)
 
     if expected_batch > 1 and req.format in ("bvh", "npz"):
         raise HTTPException(
@@ -1506,7 +1543,12 @@ def generate(req: GenerateRequest, request: Request):
         if first_heading_t is not None:
             model_kwargs["first_heading_angle"] = first_heading_t
 
-        if opts["multi_prompt"]:
+        if is_promptless:
+            model_kwargs["multi_prompt"] = False
+            model_kwargs["num_samples"] = req.num_samples
+            call_prompts = ""
+            call_frames = frame_list[0]
+        elif opts["multi_prompt"]:
             model_kwargs["multi_prompt"] = True
             model_kwargs["num_samples"] = req.num_samples
             call_prompts: Union[str, list[str]] = prompt_list
