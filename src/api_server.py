@@ -36,10 +36,44 @@ from int8_text_encoder import (  # noqa: E402
     int8_cache_exists,
 )
 
+_MOTION_QUANT = (os.environ.get("MOTION_QUANT") or "").strip().lower()
+_MOTION_BACKEND = (os.environ.get("MOTION_BACKEND") or "").strip().lower()
+
+if _MOTION_QUANT == "cpu":
+    os.environ["KIMODO_INT8_GPU"] = "0"
+    os.environ["TEXT_ENCODER_DEVICE"] = "cpu"
+elif _MOTION_QUANT == "bf16":
+    os.environ["KIMODO_INT8_GPU"] = "0"
+    os.environ["TEXT_ENCODER_DEVICE"] = "gpu"
+elif _MOTION_QUANT == "int8":
+    os.environ["KIMODO_INT8_GPU"] = "1"
+    os.environ["TEXT_ENCODER_DEVICE"] = _default_accelerator()
+elif _MOTION_QUANT == "int4":
+    raise RuntimeError(
+        "Kimodo text encoder does not support MOTION_QUANT=int4; use 'int8', 'bf16', or 'cpu'."
+    )
+elif _MOTION_QUANT:
+    raise ValueError(
+        f"Unsupported MOTION_QUANT={_MOTION_QUANT!r} for Kimodo. Expected 'bf16', 'int8', or 'cpu'."
+    )
+
+if _MOTION_QUANT == "int8" and not int8_cache_exists(DEFAULT_INT8_CACHE_DIR):
+    from int8_text_encoder import build_and_save_int8_cache  # noqa: E402
+
+    print(
+        f"[kimodo-api] MOTION_QUANT=int8 requested and cache missing at {DEFAULT_INT8_CACHE_DIR}; "
+        "building INT8 cache automatically...",
+        flush=True,
+    )
+    build_and_save_int8_cache(DEFAULT_INT8_CACHE_DIR)
+
 _use_int8_gpu = (
     os.environ.get("KIMODO_INT8_GPU", os.environ.get("KIMODO_INT8_XPU", "1")) != "0"
     and os.environ.get("TEXT_ENCODER_DEVICE", "").lower() != "cpu"
     and int8_cache_exists(DEFAULT_INT8_CACHE_DIR)
+)
+_active_quant = _MOTION_QUANT or (
+    "int8" if _use_int8_gpu else ("cpu" if os.environ.get("TEXT_ENCODER_DEVICE", "").lower() == "cpu" else "bf16")
 )
 if _use_int8_gpu:
     os.environ.setdefault("TEXT_ENCODER_DEVICE", _default_accelerator())
@@ -1115,6 +1149,7 @@ def health():
         "backend": "xpu" if _xpu_active else ("cuda" if device.startswith("cuda") else "cpu"),
         "gpu": gpu_name,
         "int8_text_encoder": _use_int8_gpu,
+        "quantization": _active_quant,
         "fps": float(model.fps) if model is not None else 30.0,
         "num_joints": int(output_sk.nbjoints) if output_sk is not None else _infer_default_num_joints(active_model),
         "vram_allocated_mb": round(alloc_mb, 1),
