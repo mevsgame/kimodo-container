@@ -110,6 +110,8 @@ def _install_stubs(tmp_output_dir: Path) -> dict[str, Any]:
     fake_int8.int8_cache_exists = lambda *a, **kw: False
     sys.modules["int8_text_encoder"] = fake_int8
 
+    torch_mod = sys.modules["torch"]
+
     # Build realistic SOMASkeleton77 and SOMASkeleton30 classes
     class FakeSOMASkeleton77:
         def __init__(self):
@@ -118,17 +120,25 @@ def _install_stubs(tmp_output_dir: Path) -> dict[str, Any]:
             self.bone_order_names = ["Hips"] + [f"Joint_{i}" for i in range(1, 77)]
             self.bone_index = {name: i for i, name in enumerate(self.bone_order_names)}
             self.joint_parents = np.array([-1] + [i - 1 for i in range(1, 77)], dtype=np.int64)
-            self.neutral_joints = types.SimpleNamespace(device="cpu")
+            nj = np.zeros((77, 3), dtype=np.float32)
+            nj[0] = [0.0, 0.95, 0.0]
+            self.neutral_joints = torch_mod.tensor(nj, dtype=torch_mod.float32, device="cpu")
 
         def to(self, _device):
             return self
 
         def fk(self, local_rot_mats, root_positions):
-            arr = local_rot_mats.numpy() if hasattr(local_rot_mats, "numpy") else np.asarray(local_rot_mats)
-            n_frames = arr.shape[0]
-            global_pos = np.zeros((n_frames, self.nbjoints, 3), dtype=np.float32)
-            global_rots = np.broadcast_to(np.eye(3, dtype=np.float32), (n_frames, self.nbjoints, 3, 3)).copy()
-            return global_rots, global_pos, None
+            arr = local_rot_mats.detach().cpu().numpy() if hasattr(local_rot_mats, "detach") else np.asarray(local_rot_mats, dtype=np.float32)
+            rp = root_positions.detach().cpu().numpy() if hasattr(root_positions, "detach") else np.asarray(root_positions, dtype=np.float32)
+            nj = self.neutral_joints.detach().cpu().numpy()
+            offsets = nj - nj[self.root_idx]
+            global_pos = rp[:, None, :] + np.einsum("nij,kj->nki", arr[:, self.root_idx], offsets)
+            global_rots = arr.copy()
+            return (
+                torch_mod.from_numpy(global_rots.astype(np.float32)),
+                torch_mod.from_numpy(global_pos.astype(np.float32)),
+                None,
+            )
 
     FakeSOMASkeleton77.__name__ = "SOMASkeleton77"
 
@@ -141,18 +151,32 @@ def _install_stubs(tmp_output_dir: Path) -> dict[str, Any]:
             ]
             self.bone_index = {name: i for i, name in enumerate(self.bone_order_names)}
             self.joint_parents = np.array([-1] + [i - 1 for i in range(1, 30)], dtype=np.int64)
-            self.neutral_joints = types.SimpleNamespace(device="cpu")
+            nj = np.zeros((30, 3), dtype=np.float32)
+            nj[0] = [0.0, 0.95, 0.0]       # Hips
+            nj[1] = [-0.45, 1.30, 0.05]    # LeftHand
+            nj[2] = [0.45, 1.30, 0.05]     # RightHand
+            nj[3] = [-0.12, 0.05, 0.0]     # LeftFoot
+            nj[4] = [0.12, 0.05, 0.0]      # RightFoot
+            for i in range(5, 30):
+                nj[i] = [0.0, 0.50 + 0.02 * i, 0.0]
+            self.neutral_joints = torch_mod.tensor(nj, dtype=torch_mod.float32, device="cpu")
             self.somaskel77 = FakeSOMASkeleton77()
 
         def to(self, _device):
             return self
 
         def fk(self, local_rot_mats, root_positions):
-            arr = local_rot_mats.numpy() if hasattr(local_rot_mats, "numpy") else np.asarray(local_rot_mats)
-            n_frames = arr.shape[0]
-            global_pos = np.zeros((n_frames, self.nbjoints, 3), dtype=np.float32)
-            global_rots = np.broadcast_to(np.eye(3, dtype=np.float32), (n_frames, self.nbjoints, 3, 3)).copy()
-            return global_rots, global_pos, None
+            arr = local_rot_mats.detach().cpu().numpy() if hasattr(local_rot_mats, "detach") else np.asarray(local_rot_mats, dtype=np.float32)
+            rp = root_positions.detach().cpu().numpy() if hasattr(root_positions, "detach") else np.asarray(root_positions, dtype=np.float32)
+            nj = self.neutral_joints.detach().cpu().numpy()
+            offsets = nj - nj[self.root_idx]
+            global_pos = rp[:, None, :] + np.einsum("nij,kj->nki", arr[:, self.root_idx], offsets)
+            global_rots = arr.copy()
+            return (
+                torch_mod.from_numpy(global_rots.astype(np.float32)),
+                torch_mod.from_numpy(global_pos.astype(np.float32)),
+                None,
+            )
 
     FakeSOMASkeleton30.__name__ = "SOMASkeleton30"
 
@@ -219,7 +243,14 @@ def _install_stubs(tmp_output_dir: Path) -> dict[str, Any]:
         "right-foot": _RightFootConstraint,
         "end-effector": _BaseConstraint,
     }
-    km_constraints._convert_constraint_local_rots_to_skeleton = lambda rots, _skel: rots
+    def _fake_convert_rots(rots, skel):
+        if rots.shape[1] == skel.nbjoints:
+            return rots
+        if rots.shape[1] == 77 and skel.nbjoints == 30:
+            return rots[:, :30]
+        raise ValueError(f"Unsupported joint count {rots.shape[1]} for skeleton with {skel.nbjoints} joints.")
+
+    km_constraints._convert_constraint_local_rots_to_skeleton = _fake_convert_rots
 
     km_exports = types.ModuleType("kimodo.exports")
     km_bvh = types.ModuleType("kimodo.exports.bvh")
@@ -798,3 +829,497 @@ def test_poses_lifecycle_and_pose_conditioned_generate(env):
     assert deleted.status_code == 200
     assert deleted.json() == {"deleted": "idle_pose"}
     assert env["client"].delete("/poses/idle_pose").status_code == 404
+
+
+def test_poses_upload_frame_count(env):
+    buf = io.BytesIO()
+    n_frames = 6
+    lrm = np.broadcast_to(np.eye(3, dtype=np.float32), (n_frames, 77, 3, 3)).copy()
+    rp = np.stack([np.array([0.1 * i, 0.95, 0.2 * i], dtype=np.float32) for i in range(n_frames)], axis=0)
+    np.savez(buf, local_rot_mats=lrm, root_positions=rp)
+    payload_bytes = buf.getvalue()
+
+    # Default frame_count=1 (backward compatible)
+    r_default = env["client"].post(
+        "/poses/upload",
+        data={"name": "slice_default", "frame": "2"},
+        files={"file": ("clip.npz", payload_bytes, "application/octet-stream")},
+    )
+    assert r_default.status_code == 200
+    assert r_default.json()["frame_count"] == 1
+    with np.load(env["poses_dir"] / "slice_default.npz", allow_pickle=False) as npz:
+        assert npz["local_rot_mats"].shape == (1, 77, 3, 3)
+        np.testing.assert_allclose(npz["root_positions"][0], rp[2])
+
+    # Explicit multi-frame slice (frame_count=3)
+    r_multi = env["client"].post(
+        "/poses/upload",
+        data={"name": "slice_three", "frame": "1", "frame_count": "3"},
+        files={"file": ("clip.npz", payload_bytes, "application/octet-stream")},
+    )
+    assert r_multi.status_code == 200
+    assert r_multi.json()["frame_count"] == 3
+    with np.load(env["poses_dir"] / "slice_three.npz", allow_pickle=False) as npz:
+        assert npz["local_rot_mats"].shape == (3, 77, 3, 3)
+        np.testing.assert_allclose(npz["root_positions"], rp[1:4])
+
+    # Invalid frame_count < 1 -> 400
+    r_zero = env["client"].post(
+        "/poses/upload",
+        data={"name": "slice_bad", "frame": "0", "frame_count": "0"},
+        files={"file": ("clip.npz", payload_bytes, "application/octet-stream")},
+    )
+    assert r_zero.status_code == 400
+
+    # frame_count exceeding remaining frames -> 400
+    r_overflow = env["client"].post(
+        "/poses/upload",
+        data={"name": "slice_overflow", "frame": "4", "frame_count": "3"},
+        files={"file": ("clip.npz", payload_bytes, "application/octet-stream")},
+    )
+    assert r_overflow.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Constraints: root2d, fullbody, end-effector (target_position w/ & w/o pose)
+# ---------------------------------------------------------------------------
+
+def _upload_test_pose(client: TestClient, name: str, root_xyz: list[float], root_yaw_rad: float = 0.0):
+    c, s = float(np.cos(root_yaw_rad)), float(np.sin(root_yaw_rad))
+    yaw_mat = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float32)
+    lrm = np.broadcast_to(np.eye(3, dtype=np.float32), (1, 77, 3, 3)).copy()
+    lrm[0, 0] = yaw_mat
+    rp = np.array([root_xyz], dtype=np.float32)
+    buf = io.BytesIO()
+    np.savez(buf, local_rot_mats=lrm, root_positions=rp)
+    resp = client.post(
+        "/poses/upload",
+        data={"name": name, "frame": "0"},
+        files={"file": (f"{name}.npz", buf.getvalue(), "application/octet-stream")},
+    )
+    assert resp.status_code == 200
+    return yaw_mat
+
+
+def _to_np(val: Any) -> np.ndarray:
+    if hasattr(val, "detach"):
+        return val.detach().cpu().numpy()
+    if hasattr(val, "numpy"):
+        return val.numpy()
+    return np.asarray(val)
+
+
+def test_constraint_root2d_trajectory(env):
+    resp = env["client"].post(
+        "/generate",
+        json={
+            "mode": "text_to_motion",
+            "prompt": "a person walks along a curved path",
+            "num_frames": 90,
+            "format": "npz",
+            "constraints": [
+                {
+                    "type": "root2d",
+                    "frame_indices": [0, 30, 60, -1],
+                    "smooth_root_2d": [[0.0, 0.0], [0.5, 1.0], [1.0, 2.0], [1.5, 3.0]],
+                    "heading_angles": [0.0, 0.25, 0.5, 0.75],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    _assert_uniform_headers(resp, expected_frames=90)
+    assert len(env["bvh_calls"]) == 0
+
+    constraints = env["model"].calls[-1]["kwargs"]["constraint_lst"]
+    assert len(constraints) == 1
+    c = constraints[0]
+    np.testing.assert_array_equal(_to_np(c.kwargs["frame_indices"]), [0, 30, 60, 89])
+    np.testing.assert_allclose(
+        _to_np(c.kwargs["smooth_root_2d"]),
+        [[0.0, 0.0], [0.5, 1.0], [1.0, 2.0], [1.5, 3.0]],
+        atol=1e-5,
+    )
+    expected_heading = np.stack(
+        [np.cos([0.0, 0.25, 0.5, 0.75]), np.sin([0.0, 0.25, 0.5, 0.75])], axis=-1
+    ).astype(np.float32)
+    np.testing.assert_allclose(_to_np(c.kwargs["global_root_heading"]), expected_heading, atol=1e-5)
+
+
+def test_constraint_fullbody_mid_clip_keyframe(env):
+    yaw_mat = _upload_test_pose(env["client"], "crouch_pose", [0.4, 0.65, 1.2], root_yaw_rad=0.4)
+
+    resp = env["client"].post(
+        "/generate",
+        json={
+            "mode": "pose_conditioned",
+            "prompt": "a person crouches mid-walk",
+            "num_frames": 60,
+            "format": "npz",
+            "constraints": [
+                {
+                    "type": "fullbody",
+                    "keyframes": [
+                        {"frame": 30, "pose": "crouch_pose", "smooth_root_2d": [0.4, 1.2]},
+                        {"frame": -1, "pose": "crouch_pose"},
+                    ],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    _assert_uniform_headers(resp, expected_frames=60)
+
+    constraints = env["model"].calls[-1]["kwargs"]["constraint_lst"]
+    assert len(constraints) == 1
+    c = constraints[0]
+    np.testing.assert_array_equal(_to_np(c.kwargs["frame_indices"]), [30, 59])
+    gpos = _to_np(c.kwargs["global_joints_positions"])
+    grots = _to_np(c.kwargs["global_joints_rots"])
+    assert gpos.shape == (2, 30, 3)
+    assert grots.shape == (2, 30, 3, 3)
+    np.testing.assert_allclose(gpos[0, 0], [0.4, 0.65, 1.2], atol=1e-5)
+    np.testing.assert_allclose(grots[0, 0], yaw_mat, atol=1e-5)
+    np.testing.assert_allclose(_to_np(c.kwargs["smooth_root_2d"]), [[0.4, 1.2], [0.4, 1.2]], atol=1e-5)
+
+
+def test_constraint_end_effector_target_position_without_pose(env):
+    sk = env["model"].skeleton
+    neutral = _to_np(sk.neutral_joints)
+    left_hand_idx = sk.bone_index["LeftHand"]
+    right_foot_idx = sk.bone_index["RightFoot"]
+
+    lh_target = [-0.2, 1.65, 0.75]
+    rf_target = [0.35, 0.25, 1.10]
+    custom_target = [0.60, 1.50, 0.40]
+
+    resp = env["client"].post(
+        "/generate",
+        json={
+            "mode": "pose_conditioned",
+            "prompt": "a person reaches and steps onto targets",
+            "num_frames": 60,
+            "format": "npz",
+            "constraints": [
+                {
+                    "type": "left-hand",
+                    "keyframes": [{"frame": 20, "target_position": lh_target}],
+                },
+                {
+                    "type": "right-foot",
+                    "keyframes": [{"frame": 40, "target_position": rf_target}],
+                },
+                {
+                    "type": "end-effector",
+                    "joint_names": ["RightHand", "LeftHand"],
+                    "keyframes": [{"frame": -1, "target_position": custom_target}],
+                },
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    _assert_uniform_headers(resp, expected_frames=60)
+
+    constraints = env["model"].calls[-1]["kwargs"]["constraint_lst"]
+    assert len(constraints) == 3
+
+    # 1. left-hand without pose: neutral pose translated so LeftHand == lh_target
+    lh_pos = _to_np(constraints[0].kwargs["global_joints_positions"])
+    lh_rot = _to_np(constraints[0].kwargs["global_joints_rots"])
+    lh_delta = np.asarray(lh_target, dtype=np.float32) - neutral[left_hand_idx]
+    np.testing.assert_allclose(lh_pos[0, left_hand_idx], lh_target, atol=1e-5)
+    np.testing.assert_allclose(lh_pos[0, 0], neutral[0] + lh_delta, atol=1e-5)
+    np.testing.assert_allclose(lh_rot[0, 0], np.eye(3, dtype=np.float32), atol=1e-5)
+
+    # 2. right-foot without pose: neutral pose translated so RightFoot == rf_target
+    rf_pos = _to_np(constraints[1].kwargs["global_joints_positions"])
+    rf_delta = np.asarray(rf_target, dtype=np.float32) - neutral[right_foot_idx]
+    np.testing.assert_allclose(rf_pos[0, right_foot_idx], rf_target, atol=1e-5)
+    np.testing.assert_allclose(rf_pos[0, 0], neutral[0] + rf_delta, atol=1e-5)
+
+    # 3. custom end-effector with joint_names=["RightHand", "LeftHand"]: primary joint is RightHand
+    right_hand_idx = sk.bone_index["RightHand"]
+    ee_c = constraints[2]
+    assert ee_c.kwargs["joint_names"] == ["RightHand", "LeftHand"]
+    np.testing.assert_array_equal(_to_np(ee_c.kwargs["frame_indices"]), [59])
+    ee_pos = _to_np(ee_c.kwargs["global_joints_positions"])
+    ee_delta = np.asarray(custom_target, dtype=np.float32) - neutral[right_hand_idx]
+    np.testing.assert_allclose(ee_pos[0, right_hand_idx], custom_target, atol=1e-5)
+    np.testing.assert_allclose(ee_pos[0, 0], neutral[0] + ee_delta, atol=1e-5)
+    # Relative pose between LeftHand and RightHand preserved
+    np.testing.assert_allclose(
+        ee_pos[0, left_hand_idx] - ee_pos[0, right_hand_idx],
+        neutral[left_hand_idx] - neutral[right_hand_idx],
+        atol=1e-5,
+    )
+
+
+def test_constraint_end_effector_target_position_with_pose_and_mixed_keyframes(env):
+    sk = env["model"].skeleton
+    neutral = _to_np(sk.neutral_joints)
+    left_hand_idx = sk.bone_index["LeftHand"]
+    right_foot_idx = sk.bone_index["RightFoot"]
+
+    yaw_rad = float(np.pi / 2.0)
+    pose_root = [1.0, 0.90, 2.0]
+    yaw_mat = _upload_test_pose(env["client"], "rotated_pose", pose_root, root_yaw_rad=yaw_rad)
+
+    lh_target = [0.25, 1.75, 1.50]
+    rf_target = [1.40, 0.15, 2.30]
+    neutral_lh_target = [-0.10, 1.40, 0.80]
+
+    resp = env["client"].post(
+        "/generate",
+        json={
+            "mode": "pose_conditioned",
+            "prompt": "a person reaches and steps with pose-guided targets",
+            "num_frames": 60,
+            "format": "npz",
+            "constraints": [
+                {
+                    "type": "left-hand",
+                    "keyframes": [
+                        {"frame": 15, "pose": "rotated_pose", "target_position": lh_target},
+                        {"frame": 45, "target_position": neutral_lh_target},
+                    ],
+                },
+                {
+                    "type": "right-foot",
+                    "keyframes": [
+                        {"frame": 30, "pose": "rotated_pose", "target_position": rf_target},
+                    ],
+                },
+                {
+                    "type": "end-effector",
+                    "joint_names": ["LeftHand"],
+                    "keyframes": [
+                        {"frame": 50, "pose": "rotated_pose", "target_position": [0.8, 1.6, 0.9]},
+                    ],
+                },
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    constraints = env["model"].calls[-1]["kwargs"]["constraint_lst"]
+    assert len(constraints) == 3
+
+    # Verify rotated pose FK + rigid translation for left-hand keyframe 0, and neutral pose for keyframe 1
+    rotated_lh_offset = yaw_mat @ (neutral[left_hand_idx] - neutral[0])
+    pre_lh_pos = np.asarray(pose_root, dtype=np.float32) + rotated_lh_offset
+    expected_delta = np.asarray(lh_target, dtype=np.float32) - pre_lh_pos
+
+    lh_pos = _to_np(constraints[0].kwargs["global_joints_positions"])
+    lh_rot = _to_np(constraints[0].kwargs["global_joints_rots"])
+    assert lh_pos.shape == (2, 30, 3)
+    np.testing.assert_allclose(lh_pos[0, left_hand_idx], lh_target, atol=1e-5)
+    np.testing.assert_allclose(lh_pos[0, 0], np.asarray(pose_root, dtype=np.float32) + expected_delta, atol=1e-5)
+    np.testing.assert_allclose(lh_rot[0, 0], yaw_mat, atol=1e-5)
+    # Keyframe 1 had pose=None -> neutral rotations and LeftHand at neutral_lh_target
+    np.testing.assert_allclose(lh_pos[1, left_hand_idx], neutral_lh_target, atol=1e-5)
+    np.testing.assert_allclose(lh_rot[1, 0], np.eye(3, dtype=np.float32), atol=1e-5)
+
+    # Verify right-foot with pose + target_position
+    rotated_rf_offset = yaw_mat @ (neutral[right_foot_idx] - neutral[0])
+    pre_rf_pos = np.asarray(pose_root, dtype=np.float32) + rotated_rf_offset
+    rf_delta = np.asarray(rf_target, dtype=np.float32) - pre_rf_pos
+    rf_pos = _to_np(constraints[1].kwargs["global_joints_positions"])
+    rf_rot = _to_np(constraints[1].kwargs["global_joints_rots"])
+    np.testing.assert_allclose(rf_pos[0, right_foot_idx], rf_target, atol=1e-5)
+    np.testing.assert_allclose(rf_pos[0, 0], np.asarray(pose_root, dtype=np.float32) + rf_delta, atol=1e-5)
+    np.testing.assert_allclose(rf_rot[0, 0], yaw_mat, atol=1e-5)
+
+    # Verify custom end-effector with pose + target_position
+    ee_pos = _to_np(constraints[2].kwargs["global_joints_positions"])
+    ee_rot = _to_np(constraints[2].kwargs["global_joints_rots"])
+    np.testing.assert_allclose(ee_pos[0, left_hand_idx], [0.8, 1.6, 0.9], atol=1e-5)
+    np.testing.assert_allclose(ee_rot[0, 0], yaw_mat, atol=1e-5)
+
+
+def test_constraint_keyframe_validation_errors(env):
+    _upload_test_pose(env["client"], "valid_pose", [0.0, 0.95, 0.0])
+
+    # 1. End-effector missing both pose and target_position -> 400
+    r_missing = env["client"].post(
+        "/generate",
+        json={
+            "prompt": "reach",
+            "num_frames": 30,
+            "constraints": [{"type": "left-hand", "keyframes": [{"frame": 10}]}],
+        },
+    )
+    assert r_missing.status_code == 400
+
+    # 2. target_position bad length (2 elements) -> 400
+    r_short = env["client"].post(
+        "/generate",
+        json={
+            "prompt": "reach",
+            "num_frames": 30,
+            "constraints": [
+                {"type": "left-hand", "keyframes": [{"frame": 10, "target_position": [0.1, 1.2]}]}
+            ],
+        },
+    )
+    assert r_short.status_code == 400
+
+    # 3. target_position bad length (4 elements) -> 400
+    r_long = env["client"].post(
+        "/generate",
+        json={
+            "prompt": "reach",
+            "num_frames": 30,
+            "constraints": [
+                {"type": "right-foot", "keyframes": [{"frame": 10, "target_position": [0.1, 0.2, 0.3, 0.4]}]}
+            ],
+        },
+    )
+    assert r_long.status_code == 400
+
+    # 4. target_position non-finite float (NaN / Inf) -> 400
+    r_nan = env["client"].post(
+        "/generate",
+        content='{"prompt": "reach", "num_frames": 30, "constraints": [{"type": "left-hand", "keyframes": [{"frame": 10, "target_position": [0.1, NaN, 0.3]}]}]}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_nan.status_code == 400
+    assert "target_position" in r_nan.json()["detail"]
+
+    r_inf = env["client"].post(
+        "/generate",
+        content='{"prompt": "reach", "num_frames": 30, "constraints": [{"type": "left-hand", "keyframes": [{"frame": 10, "target_position": [0.1, Infinity, 0.3]}]}]}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_inf.status_code == 400
+    assert "target_position" in r_inf.json()["detail"]
+
+    # 5. fullbody without pose -> 400
+    r_fb_no_pose = env["client"].post(
+        "/generate",
+        json={
+            "prompt": "crouch",
+            "num_frames": 30,
+            "constraints": [{"type": "fullbody", "keyframes": [{"frame": 15}]}],
+        },
+    )
+    assert r_fb_no_pose.status_code == 400
+
+    # 6. fullbody with target_position instead of pose -> 400
+    r_fb_target_only = env["client"].post(
+        "/generate",
+        json={
+            "prompt": "crouch",
+            "num_frames": 30,
+            "constraints": [
+                {"type": "fullbody", "keyframes": [{"frame": 15, "target_position": [0.0, 1.0, 0.0]}]}
+            ],
+        },
+    )
+    assert r_fb_target_only.status_code == 400
+
+    # 7. fullbody with both pose and target_position -> 400
+    r_fb_with_target = env["client"].post(
+        "/generate",
+        json={
+            "prompt": "crouch",
+            "num_frames": 30,
+            "constraints": [
+                {
+                    "type": "fullbody",
+                    "keyframes": [{"frame": 15, "pose": "valid_pose", "target_position": [0.0, 1.0, 0.0]}],
+                }
+            ],
+        },
+    )
+    assert r_fb_with_target.status_code == 400
+
+    # 8. Custom end-effector with unknown joint name -> 400
+    r_bad_joint = env["client"].post(
+        "/generate",
+        json={
+            "prompt": "reach",
+            "num_frames": 30,
+            "constraints": [
+                {
+                    "type": "end-effector",
+                    "joint_names": ["NotARealJoint"],
+                    "keyframes": [{"frame": 10, "target_position": [0.0, 1.0, 0.0]}],
+                }
+            ],
+        },
+    )
+    assert r_bad_joint.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Multi-prompt stitching + Kimodo conditioning options
+# ---------------------------------------------------------------------------
+
+def test_generate_multi_prompt_with_all_options_and_npz(env):
+    resp = env["client"].post(
+        "/generate",
+        json={
+            "mode": "text_to_motion",
+            "prompts": ["a person walks forward", "a person jumps and lands", "a person waves"],
+            "num_frames": [45, 30, 40],
+            "steps": 30,
+            "cfg_weight": [2.2, 2.8],
+            "post_processing": True,
+            "seed": 123,
+            "format": "npz",
+            "options": {
+                "multi_prompt": True,
+                "num_transition_frames": 8,
+                "first_heading_angle": 1.25,
+                "cfg_type": "separated",
+                "root_margin": 0.06,
+            },
+            "constraints": [
+                {
+                    "type": "left-hand",
+                    "keyframes": [{"frame": -1, "target_position": [-0.3, 1.8, 0.4]}],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/octet-stream"
+    _assert_uniform_headers(resp, expected_frames=115)
+    assert len(env["bvh_calls"]) == 0
+
+    call = env["model"].calls[-1]
+    assert call["prompts"] == ["a person walks forward", "a person jumps and lands", "a person waves"]
+    assert call["num_frames"] == [45, 30, 40]
+    kw = call["kwargs"]
+    assert kw["multi_prompt"] is True
+    assert kw["num_transition_frames"] == 8
+    assert kw["num_denoising_steps"] == 30
+    assert kw["cfg_type"] == "separated"
+    assert kw["cfg_weight"] == [2.2, 2.8]
+    assert kw["root_margin"] == pytest.approx(0.06)
+    assert float(_to_np(kw["first_heading_angle"])) == pytest.approx(1.25)
+    assert len(kw["constraint_lst"]) == 1
+    np.testing.assert_array_equal(_to_np(kw["constraint_lst"][0].kwargs["frame_indices"]), [114])
+
+    with np.load(io.BytesIO(resp.content), allow_pickle=False) as npz:
+        assert npz["posed_joints"].shape == (115, 77, 3)
+        assert npz["root_positions"].shape == (115, 3)
+        assert npz["local_rot_mats"].shape == (115, 77, 3, 3)
+        assert npz["global_rot_mats"].shape == (115, 77, 3, 3)
+
+    # Also verify nocfg and regular cfg_type work cleanly
+    r_nocfg = env["client"].post(
+        "/generate",
+        json={
+            "mode": "pose_conditioned",
+            "prompts": ["walk", "stop"],
+            "num_frames": [20, 20],
+            "format": "npz",
+            "options": {"cfg_type": "nocfg", "num_transition_frames": 4, "root_margin": 0.02},
+        },
+    )
+    assert r_nocfg.status_code == 200
+    _assert_uniform_headers(r_nocfg, expected_frames=40)
+    kw_nocfg = env["model"].calls[-1]["kwargs"]
+    assert kw_nocfg["cfg_type"] == "nocfg"
+    assert "cfg_weight" not in kw_nocfg
+    assert kw_nocfg["root_margin"] == pytest.approx(0.02)

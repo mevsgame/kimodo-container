@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import math
 import os
 import re
 import sys
@@ -198,9 +199,19 @@ class SavePoseRequest(BaseModel):
 
 class PoseKeyframe(BaseModel):
     frame: int = Field(..., description="Frame index for this keyframe (supports negative indices like -1).")
-    pose: Union[str, PoseRef] = Field(
-        ...,
-        description="Saved pose name (from /poses) or {file, frame} in /data/outputs.",
+    pose: Optional[Union[str, PoseRef]] = Field(
+        None,
+        description=(
+            "Saved pose name (from /poses) or {file, frame} in /data/outputs. "
+            "Required for fullbody constraints; optional for end-effector constraints when target_position is provided."
+        ),
+    )
+    target_position: Optional[list[float]] = Field(
+        None,
+        description=(
+            "Optional [x, y, z] 3D target position in generator meters for the primary constrained "
+            "end-effector joint (end-effector constraints only)."
+        ),
     )
     smooth_root_2d: Optional[list[float]] = Field(
         None,
@@ -402,7 +413,9 @@ def _validate_output_npz(filename: str) -> Path:
     return target
 
 
-def _extract_single_frame(raw: dict[str, np.ndarray], frame: int) -> dict[str, np.ndarray]:
+def _extract_frames(raw: dict[str, np.ndarray], frame: int, frame_count: int = 1) -> dict[str, np.ndarray]:
+    if frame_count < 1:
+        raise HTTPException(status_code=400, detail=f"frame_count must be >= 1, got {frame_count}.")
     if "local_rot_mats" not in raw or "root_positions" not in raw:
         raise HTTPException(
             status_code=400,
@@ -438,10 +451,19 @@ def _extract_single_frame(raw: dict[str, np.ndarray], frame: int) -> dict[str, n
             status_code=400,
             detail=f"Frame index {frame} out of range for motion with {num_frames} frames.",
         )
+    if resolved_frame + frame_count > num_frames:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Requested frame_count={frame_count} starting at frame {frame} "
+                f"(resolved {resolved_frame}) exceeds motion with {num_frames} frames."
+            ),
+        )
 
+    end_frame = resolved_frame + frame_count
     result: dict[str, np.ndarray] = {
-        "local_rot_mats": local_rot_mats[resolved_frame : resolved_frame + 1].astype(np.float32),
-        "root_positions": root_positions[resolved_frame : resolved_frame + 1].astype(np.float32),
+        "local_rot_mats": local_rot_mats[resolved_frame:end_frame].astype(np.float32),
+        "root_positions": root_positions[resolved_frame:end_frame].astype(np.float32),
     }
     for key in ("posed_joints", "global_rot_mats"):
         if key in raw:
@@ -449,8 +471,12 @@ def _extract_single_frame(raw: dict[str, np.ndarray], frame: int) -> dict[str, n
             if arr.ndim >= 2 and arr.shape[0] == 1 and local_rot_mats is not raw["local_rot_mats"]:
                 arr = arr[0]
             if arr.ndim >= 1 and arr.shape[0] == num_frames:
-                result[key] = arr[resolved_frame : resolved_frame + 1].astype(np.float32)
+                result[key] = arr[resolved_frame:end_frame].astype(np.float32)
     return result
+
+
+def _extract_single_frame(raw: dict[str, np.ndarray], frame: int) -> dict[str, np.ndarray]:
+    return _extract_frames(raw, frame, frame_count=1)
 
 
 def _load_pose_ref(ref: Union[str, PoseRef]) -> tuple[np.ndarray, np.ndarray]:
@@ -702,6 +728,74 @@ def _resolve_cfg(
     )
 
 
+def _neutral_pose_arrays(skeleton) -> tuple[np.ndarray, np.ndarray]:
+    nbjoints = int(skeleton.nbjoints)
+    root_idx = int(getattr(skeleton, "root_idx", 0))
+    local_rot_mats = np.broadcast_to(np.eye(3, dtype=np.float32), (1, nbjoints, 3, 3)).copy()
+    root_positions = np.zeros((1, 3), dtype=np.float32)
+
+    neutral = getattr(skeleton, "neutral_joints", None)
+    if neutral is not None:
+        if hasattr(neutral, "detach"):
+            neutral_np = neutral.detach().cpu().numpy()
+        elif hasattr(neutral, "numpy"):
+            neutral_np = neutral.numpy()
+        elif isinstance(neutral, np.ndarray):
+            neutral_np = neutral
+        else:
+            neutral_np = None
+
+        if neutral_np is not None:
+            neutral_arr = np.asarray(neutral_np, dtype=np.float32)
+            if neutral_arr.ndim == 2 and neutral_arr.shape[0] > root_idx and neutral_arr.shape[1] == 3:
+                root_positions = neutral_arr[root_idx : root_idx + 1].copy()
+            elif neutral_arr.ndim == 3 and neutral_arr.shape[1] > root_idx and neutral_arr.shape[2] == 3:
+                root_positions = neutral_arr[0, root_idx : root_idx + 1].copy()
+
+    return local_rot_mats, root_positions
+
+
+def _validate_target_position(target_position: list[float], constraint_type: str) -> list[float]:
+    if not isinstance(target_position, list) or len(target_position) != 3:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{constraint_type}: keyframe target_position must be a 3-element list [x, y, z].",
+        )
+    coords: list[float] = []
+    for val in target_position:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{constraint_type}: keyframe target_position must contain 3 finite floats [x, y, z].",
+            )
+        coords.append(float(val))
+    return coords
+
+
+def _resolve_primary_ee_joint_idx(
+    skeleton,
+    constraint_type: str,
+    constraint_cls: Any,
+    joint_names: Optional[list[str]],
+) -> int:
+    bone_index = getattr(skeleton, "bone_index", {}) or {}
+    candidates = list(joint_names) if joint_names else list(getattr(constraint_cls, "joint_names", []) or [])
+    for name in candidates:
+        if name in bone_index:
+            return int(bone_index[name])
+
+    attr_prefix = constraint_type.replace("-", "_")
+    for attr in (f"{attr_prefix}_idx", f"{attr_prefix}_joint_idx"):
+        idx = getattr(skeleton, attr, None)
+        if isinstance(idx, int):
+            return idx
+
+    raise HTTPException(
+        status_code=400,
+        detail=f"{constraint_type}: could not resolve primary end-effector joint on skeleton.",
+    )
+
+
 def _fk_from_pose_entries(
     model,
     device: str,
@@ -709,16 +803,19 @@ def _fk_from_pose_entries(
 ) -> tuple[torch.device | str, torch.Tensor, torch.Tensor, torch.Tensor]:
     skel_device = model.skeleton.neutral_joints.device if hasattr(model.skeleton, "neutral_joints") else device
     indices = torch.tensor([e[0] for e in entries], dtype=torch.long, device=skel_device)
-    local_rot_mats_np = np.concatenate([e[1] for e in entries], axis=0)
+
+    converted_lrms = []
+    for _, lrm_np, _ in entries:
+        lrm_t = torch.from_numpy(lrm_np).to(device=skel_device, dtype=torch.float32)
+        try:
+            lrm_t = _convert_constraint_local_rots_to_skeleton(lrm_t, model.skeleton)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        converted_lrms.append(lrm_t[0])
+
+    local_rot_mats_t = torch.stack(converted_lrms, dim=0)
     root_positions_np = np.concatenate([e[2] for e in entries], axis=0)
-
-    local_rot_mats_t = torch.from_numpy(local_rot_mats_np).to(device=skel_device, dtype=torch.float32)
     root_positions_t = torch.from_numpy(root_positions_np).to(device=skel_device, dtype=torch.float32)
-
-    try:
-        local_rot_mats_t = _convert_constraint_local_rots_to_skeleton(local_rot_mats_t, model.skeleton)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     global_rots, global_pos, _ = model.skeleton.fk(local_rot_mats_t, root_positions_t)
     return skel_device, indices, global_pos, global_rots
@@ -842,16 +939,66 @@ def _build_constraints(
             )
 
         cls = TYPE_TO_CLASS[item.type]
+        is_fullbody = isinstance(item, FullBodyConstraint)
         if has_keyframes:
             if not item.keyframes:
                 raise HTTPException(status_code=400, detail=f"{item.type}: 'keyframes' must not be empty.")
             resolved = _resolve_frame_indices([kf.frame for kf in item.keyframes], total_frames)
             entries = []
+            validated_targets: list[Optional[list[float]]] = []
             for frame_idx, kf in zip(resolved, item.keyframes):
-                lrm, rp = _load_pose_ref(kf.pose)
+                if is_fullbody:
+                    if kf.pose is None:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="fullbody: every keyframe must provide 'pose'.",
+                        )
+                    if kf.target_position is not None:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="fullbody: 'target_position' is only supported on end-effector constraints.",
+                        )
+                    lrm, rp = _load_pose_ref(kf.pose)
+                    validated_targets.append(None)
+                else:
+                    if kf.pose is None and kf.target_position is None:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"{item.type}: keyframe must provide at least one of 'pose' or 'target_position'.",
+                        )
+                    target_xyz = (
+                        _validate_target_position(kf.target_position, item.type)
+                        if kf.target_position is not None
+                        else None
+                    )
+                    validated_targets.append(target_xyz)
+                    if kf.pose is not None:
+                        lrm, rp = _load_pose_ref(kf.pose)
+                    else:
+                        lrm, rp = _neutral_pose_arrays(model.skeleton)
                 entries.append((frame_idx, lrm, rp))
 
             _, indices_t, global_pos, global_rots = _fk_from_pose_entries(model, device, entries)
+
+            if not is_fullbody and any(t is not None for t in validated_targets):
+                primary_ee_joint_idx = _resolve_primary_ee_joint_idx(
+                    model.skeleton,
+                    item.type,
+                    cls,
+                    item.joint_names if isinstance(item, EndEffectorConstraint) else None,
+                )
+                global_pos_np = np.array(
+                    global_pos.detach().cpu().numpy() if hasattr(global_pos, "detach") else global_pos,
+                    dtype=np.float32,
+                    copy=True,
+                )
+                for idx, target_xyz in enumerate(validated_targets):
+                    if target_xyz is not None:
+                        target_arr = np.asarray(target_xyz, dtype=np.float32)
+                        delta = target_arr - global_pos_np[idx, primary_ee_joint_idx]
+                        global_pos_np[idx] = global_pos_np[idx] + delta
+                global_pos = torch.from_numpy(global_pos_np).to(device=skel_device, dtype=torch.float32)
+
             smooth_root_2d_t = None
             if any(kf.smooth_root_2d is not None for kf in item.keyframes):
                 fallback_root = global_pos[:, model.skeleton.root_idx, [0, 2]]
@@ -1052,8 +1199,11 @@ async def upload_pose(
     name: str = Form(...),
     file: UploadFile = File(...),
     frame: int = Form(0),
+    frame_count: int = Form(1),
 ):
     valid_name = _validate_pose_name(name)
+    if frame_count < 1:
+        raise HTTPException(status_code=400, detail=f"frame_count must be >= 1, got {frame_count}.")
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
@@ -1063,14 +1213,15 @@ async def upload_pose(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid .npz file: {exc}") from exc
 
-    single = _extract_single_frame(raw, frame)
+    sliced = _extract_frames(raw, frame, frame_count=frame_count)
     target = POSES_DIR / f"{valid_name}.npz"
-    save_kimodo_npz(str(target), single)
+    save_kimodo_npz(str(target), sliced)
     return {
         "name": valid_name,
         "file": target.name,
         "frame": frame,
-        "num_joints": int(single["local_rot_mats"].shape[1]),
+        "frame_count": int(sliced["local_rot_mats"].shape[0]),
+        "num_joints": int(sliced["local_rot_mats"].shape[1]),
     }
 
 

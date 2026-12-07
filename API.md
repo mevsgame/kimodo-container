@@ -139,12 +139,13 @@ curl -s -X POST http://127.0.0.1:8000/poses \
 ```
 
 ### `POST /poses/upload`
-Upload a `.npz` file directly:
+Upload a `.npz` file directly (pass optional `frame_count >= 1`, default `1`, to store a consecutive frame slice):
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/poses/upload \
   -F "name=relaxed_idle" \
   -F "frame=0" \
+  -F "frame_count=1" \
   -F "file=@relaxed_idle.npz"
 ```
 
@@ -234,6 +235,8 @@ curl -s -X POST http://127.0.0.1:8000/generate \
 Pin full-body poses at **any** frame indices (not just `start_pose`/`end_pose`). Supports two input modes:
 
 #### Mode A: Ergonomic `keyframes` (referencing `/poses` or `/data/outputs/*.npz`)
+Every `fullbody` keyframe **requires** `"pose"` (omitting `"pose"` or passing `"target_position"` returns HTTP `400`).
+
 ```bash
 curl -s -X POST http://127.0.0.1:8000/generate \
   -H "Content-Type: application/json" \
@@ -261,34 +264,67 @@ Pass `frame_indices`, `local_joints_rot` (`[N, J, 3]` axis-angle rotations), `ro
 Constrain specific limbs or arbitrary skeleton joints along a trajectory of keyframes:
 
 - Preset types: `"left-hand"`, `"right-hand"`, `"left-foot"`, `"right-foot"`
-- Custom type: `"end-effector"` with required `"joint_names": [...]` (use `GET /skeleton` to list valid `joint_names`)
+- Custom type: `"end-effector"` with required non-empty `"joint_names": [...]` (use `GET /skeleton` to list valid `joint_names`)
+
+#### Keyframe Schema (`PoseKeyframe`)
+Each entry in `keyframes` accepts:
+- `frame` *(required, `int`)*: Frame index (supports negative indices like `-1`).
+- `pose` *(optional, `string | {file, frame}`)*: Saved pose name (from `/poses`) or output `.npz` frame reference.
+- `target_position` *(optional, `[x, y, z]`)*: 3D target position in generator meters (validated as 3 finite floats).
+- `smooth_root_2d` *(optional, `[x, z]`)*: Optional 2D root position override in meters.
+
+At least one of `pose` or `target_position` must be provided on every end-effector keyframe (otherwise HTTP `400`):
+- **`pose` only:** Loads and FKs `pose` directly.
+- **`target_position` without `pose`:** Builds a neutral rest pose (`skeleton.neutral_joints` + identity local rotations → FK) and translates all joint positions rigidly by `delta = target_position - global_pos[primary_ee_joint]` so the primary constrained end-effector joint lands exactly on `target_position`.
+- **`target_position` with `pose`:** Loads and FKs `pose`, then translates all joint positions (including root) rigidly by `delta = target_position - global_pos[primary_ee_joint]` so the pose's orientation is preserved while the primary constrained end-effector joint lands exactly on `target_position`.
+- The primary end-effector joint is the preset's primary joint (e.g. `LeftHand` for `"left-hand"`, `RightFoot` for `"right-foot"`) or `joint_names[0]` for custom `"end-effector"`.
 
 Both `keyframes` mode and native `constraints.json` mode are supported:
 
+**Example — 3D target position without a reference pose (`left-hand`):**
 ```bash
 curl -s -X POST http://127.0.0.1:8000/generate \
   -H "Content-Type: application/json" \
   -d '{
-    "prompt": "a person walks and reaches up with their right hand",
-    "duration": 3.0,
+    "prompt": "a person reaches forward with their left hand",
+    "num_frames": 90,
     "constraints": [
       {
-        "type": "right-hand",
+        "type": "left-hand",
         "keyframes": [
-          {"frame": 45, "pose": {"file": "reach_up.npz", "frame": 20}}
+          {"frame": 45, "target_position": [-0.3, 1.5, 0.6]}
         ]
       }
     ]
   }'
 ```
 
-Custom joints with `"end-effector"` (valid `joint_names` for SOMA: `"LeftHand"`, `"RightHand"`, `"LeftFoot"`, `"RightFoot"`, `"Hips"`):
+**Example — 3D target position combined with a reference pose (`right-foot`):**
+```bash
+curl -s -X POST http://127.0.0.1:8000/generate \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "a person steps onto a raised ledge",
+    "num_frames": 90,
+    "constraints": [
+      {
+        "type": "right-foot",
+        "keyframes": [
+          {"frame": 45, "pose": {"file": "step_up.npz", "frame": 20}, "target_position": [0.2, 0.35, 1.1]}
+        ]
+      }
+    ]
+  }'
+```
+
+**Example — Custom joints with `"end-effector"` (valid `joint_names` for SOMA include `"LeftHand"`, `"RightHand"`, `"LeftFoot"`, `"RightFoot"`, `"Hips"`):**
 ```json
 {
   "type": "end-effector",
   "joint_names": ["LeftHand", "RightHand"],
   "keyframes": [
-    {"frame": 30, "pose": "look_and_reach"}
+    {"frame": 30, "pose": "look_and_reach"},
+    {"frame": 60, "target_position": [-0.25, 1.7, 0.45]}
   ]
 }
 ```
