@@ -57,16 +57,6 @@ elif _MOTION_QUANT:
         f"Unsupported MOTION_QUANT={_MOTION_QUANT!r} for Kimodo. Expected 'bf16', 'int8', or 'cpu'."
     )
 
-if _MOTION_QUANT == "int8" and not int8_cache_exists(DEFAULT_INT8_CACHE_DIR):
-    from int8_text_encoder import build_and_save_int8_cache  # noqa: E402
-
-    print(
-        f"[kimodo-api] MOTION_QUANT=int8 requested and cache missing at {DEFAULT_INT8_CACHE_DIR}; "
-        "building INT8 cache automatically...",
-        flush=True,
-    )
-    build_and_save_int8_cache(DEFAULT_INT8_CACHE_DIR)
-
 _use_int8_gpu = (
     os.environ.get("KIMODO_INT8_GPU", os.environ.get("KIMODO_INT8_XPU", "1")) != "0"
     and os.environ.get("TEXT_ENCODER_DEVICE", "").lower() != "cpu"
@@ -177,24 +167,79 @@ def _vram_stats(device: str) -> tuple[float, float, str]:
     return 0.0, 0.0, "cpu"
 
 
+_STARTUP_LOCK = threading.Lock()
+_STARTUP: dict[str, Any] = {
+    "stage": "initializing",
+    "message": "Starting server...",
+    "started_at": time.monotonic(),
+    "error": None,
+}
+
+
+def _set_startup(stage: str, message: str, error: Optional[str] = None) -> None:
+    with _STARTUP_LOCK:
+        _STARTUP["stage"] = stage
+        _STARTUP["message"] = message
+        _STARTUP["error"] = error
+
+
+def _startup_snapshot() -> dict[str, Any]:
+    with _STARTUP_LOCK:
+        return {
+            "stage": _STARTUP["stage"],
+            "message": _STARTUP["message"],
+            "elapsed_secs": round(max(0.0, time.monotonic() - float(_STARTUP["started_at"])), 1),
+            "error": _STARTUP["error"],
+        }
+
+
+def _background_load_model() -> None:
+    global _use_int8_gpu, _active_quant
+    try:
+        t0 = time.perf_counter()
+        if _MOTION_QUANT == "int8" and not int8_cache_exists(DEFAULT_INT8_CACHE_DIR):
+            from int8_text_encoder import build_and_save_int8_cache  # noqa: E402
+
+            _set_startup("quantizing", "Building TorchAO INT8 text encoder cache (one-time)...")
+            build_and_save_int8_cache(DEFAULT_INT8_CACHE_DIR)
+            _use_int8_gpu = True
+            _active_quant = "int8"
+            install_int8_text_encoder_patch(DEFAULT_INT8_CACHE_DIR, device=_default_accelerator())
+
+        model_name = os.environ.get("KIMODO_MODEL") or DEFAULT_MODEL
+        device = _default_accelerator()
+        _set_startup("loading_model", f"Loading {model_name} on {device}...")
+        model, resolved = load_model(
+            model_name,
+            device=device,
+            default_family="Kimodo",
+            return_resolved_name=True,
+        )
+        _sync_device(device)
+        _STATE["model"] = model
+        _STATE["resolved_model"] = resolved
+        _STATE["device"] = device
+        _set_startup("ready", "Ready")
+        print(f"[kimodo-api] Loaded {resolved} on {device} in {time.perf_counter() - t0:.2f}s", flush=True)
+    except Exception as exc:
+        _set_startup("error", f"Startup failed: {exc}", error=str(exc))
+        print(f"[kimodo-api] Startup failed: {exc}", flush=True)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    model_name = os.environ.get("KIMODO_MODEL") or DEFAULT_MODEL
-    device = _default_accelerator()
-    t0 = time.perf_counter()
-    model, resolved = load_model(
-        model_name,
-        device=device,
-        default_family="Kimodo",
-        return_resolved_name=True,
-    )
-    _sync_device(device)
-    _STATE["model"] = model
-    _STATE["resolved_model"] = resolved
-    _STATE["device"] = device
-    print(f"[kimodo-api] Loaded {resolved} on {device} in {time.perf_counter() - t0:.2f}s", flush=True)
+    if os.environ.get("KIMODO_SKIP_LOAD", "0") == "1" or _STATE["model"] is not None:
+        if _STATE["model"] is not None:
+            _set_startup("ready", "Ready")
+        yield
+        return
+
+    with _STARTUP_LOCK:
+        _STARTUP["started_at"] = time.monotonic()
+    _set_startup("initializing", "Starting Kimodo background loader...")
+    loader = threading.Thread(target=_background_load_model, name="kimodo-loader", daemon=True)
+    loader.start()
     yield
-    _STATE["model"] = None
 
 
 app = FastAPI(
@@ -1139,8 +1184,24 @@ def health():
     alloc_mb, total_mb, gpu_name = _vram_stats(device)
     output_sk = _get_output_skeleton(model, device) if model is not None else None
     active_model = _STATE["resolved_model"] or os.environ.get("KIMODO_MODEL") or DEFAULT_MODEL
+    startup = _startup_snapshot()
+    if model is not None:
+        status = "ready"
+        startup_out = {
+            "stage": "ready",
+            "message": "Ready",
+            "elapsed_secs": startup["elapsed_secs"],
+            "error": None,
+        }
+    elif startup["error"] is not None:
+        status = "error"
+        startup_out = startup
+    else:
+        status = "loading"
+        startup_out = startup
+
     return {
-        "status": "ready" if model is not None else "loading",
+        "status": status,
         "api_version": API_VERSION,
         "provider": PROVIDER_ID,
         "model": active_model,
@@ -1154,6 +1215,7 @@ def health():
         "num_joints": int(output_sk.nbjoints) if output_sk is not None else _infer_default_num_joints(active_model),
         "vram_allocated_mb": round(alloc_mb, 1),
         "vram_total_mb": round(total_mb, 1),
+        "startup": startup_out,
         "capabilities": dict(CAPABILITIES),
     }
 
@@ -1162,7 +1224,13 @@ def health():
 def skeleton_info():
     model = _STATE["model"]
     if model is None:
-        raise HTTPException(status_code=503, detail="Model is still loading.")
+        startup = _startup_snapshot()
+        detail = (
+            f"Startup failed: {startup['error']}"
+            if startup["error"] is not None
+            else f"Model is still loading ({startup['stage']}): {startup['message']}"
+        )
+        raise HTTPException(status_code=503, detail=detail)
     sk = _get_output_skeleton(model, _STATE["device"])
     joint_names = list(getattr(sk, "bone_order_names", []))
     joint_parents = [int(p) for p in sk.joint_parents.tolist()]

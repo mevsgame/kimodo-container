@@ -1323,3 +1323,27 @@ def test_generate_multi_prompt_with_all_options_and_npz(env):
     assert kw_nocfg["cfg_type"] == "nocfg"
     assert "cfg_weight" not in kw_nocfg
     assert kw_nocfg["root_margin"] == pytest.approx(0.02)
+
+
+def test_health_startup_heartbeat_states(env):
+    srv = api_server
+    h_ready = env["client"].get("/health").json()
+    assert h_ready["status"] == "ready"
+    assert h_ready["startup"]["stage"] == "ready"
+
+    orig_model = srv._STATE["model"]
+    try:
+        srv._STATE["model"] = None
+        srv._set_startup("quantizing", "Building TorchAO INT8 text encoder cache...")
+        h_load = env["client"].get("/health").json()
+        assert h_load["status"] == "loading"
+        assert h_load["startup"]["stage"] == "quantizing"
+        assert "INT8" in h_load["startup"]["message"]
+
+        srv._set_startup("error", "Startup failed: oom", error="oom")
+        h_err = env["client"].get("/health").json()
+        assert h_err["status"] == "error"
+        assert h_err["startup"]["error"] == "oom"
+    finally:
+        srv._STATE["model"] = orig_model
+        srv._set_startup("ready", "Ready")
