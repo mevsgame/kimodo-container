@@ -1,6 +1,6 @@
 # kimodo-container
 
-Containerized **NVIDIA Kimodo** (`nv-tlabs/kimodo`) motion generation **FastAPI server & CLI** with **TorchAO INT8** text-encoder quantization.
+Containerized **NVIDIA Kimodo** (`nv-tlabs/kimodo`) motion generation **FastAPI server (`motion-api/v1`) & CLI** with **TorchAO INT8** text-encoder quantization.
 
 - **No host Python / `uv` / `hf` CLI required** — everything runs inside Podman or Docker.
 - **Intel Arc (XPU) on Linux** via `Containerfile.xpu` + a lightweight PyTorch CUDA-to-XPU shim (`src/xpu_cuda_shim.py`).
@@ -91,37 +91,50 @@ Once `./kimodo-ctl serve` (or `docker compose --profile cuda up`) is running:
 
 ### Generate Motion (`POST /generate`)
 
-By default (`"format": "links"`), `/generate` saves both `.bvh` and `.npz` into `./data/outputs` and returns download URLs:
+By default (`"format": "npz"`), `/generate` returns a canonical strictly-numeric `.npz` binary directly in one HTTP request (without generating `.bvh`):
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/generate \
   -H "Content-Type: application/json" \
-  -d '{"prompt": "a person walks forward and waves", "duration": 3.0, "diffusion_steps": 50}'
+  -d '{"prompt": "a person walks forward and waves", "duration": 3.0, "steps": 50}' \
+  -o motion.npz
 ```
 
-Example response:
+To save `.npz` into `./data/outputs` and receive download links, pass `"format": "links"` (add `"options": {"include_bvh": true}` if you also want a `.bvh` file):
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/generate \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "a person walks forward and waves", "duration": 3.0, "steps": 50, "format": "links"}'
+```
+
+Example response (`"format": "links"`):
 ```json
 {
   "id": "motion_1796551200_a1b2c3",
+  "provider": "kimodo",
+  "model": "Kimodo-SOMA-RP-v1.2",
   "prompt": "a person walks forward and waves",
   "fps": 30.0,
   "num_frames": 90,
   "generation_time_ms": 3042.1,
-  "bvh_url": "http://127.0.0.1:8000/files/motion_1796551200_a1b2c3.bvh",
   "npz_url": "http://127.0.0.1:8000/files/motion_1796551200_a1b2c3.npz",
-  "local_bvh": "motion_1796551200_a1b2c3.bvh",
-  "local_npz": "motion_1796551200_a1b2c3.npz"
+  "local_npz": "motion_1796551200_a1b2c3.npz",
+  "bvh_url": null,
+  "local_bvh": null
 }
 ```
 
 Supported `"format"` values:
-- `"links"` *(default)* — saves `.bvh` + `.npz` and returns JSON with `bvh_url` / `npz_url`.
-- `"bvh"` — returns the `.bvh` file directly in the response body.
-- `"npz"` — returns the `.npz` file directly in the response body.
+- `"npz"` *(default)* — returns the canonical `.npz` file directly in the response body (no `.bvh` generated).
+- `"links"` — saves `.npz` (and `.bvh` only if `"options": {"include_bvh": true}`) and returns JSON with `npz_url` / `bvh_url`.
 - `"json"` — returns `joint_names`, `joint_parents`, `root_positions`, `posed_joints`, `local_rot_quats_xyzw`, and `foot_contacts` inline.
+- `"bvh"` — explicitly generates and returns the `.bvh` file directly in the response body.
+
+Every successful `/generate` response attaches `X-Generation-Time-Ms`, `X-Motion-Provider`, `X-Motion-Model`, `X-Motion-Fps`, `X-Motion-Num-Frames`, and `X-Motion-Skeleton` headers.
 
 ### Importing into Blender
-Open Blender → **File → Import → Motion Capture (.bvh)** → select the downloaded `.bvh` (30 fps).
+Generate with `"format": "bvh"` (or `"format": "links"` with `"options": {"include_bvh": true}`), then open Blender → **File → Import → Motion Capture (.bvh)** → select the `.bvh` (30 fps).
 
 ### Start / End Reference Poses
 You can pin a canonical idle pose at frame `0` (`start_pose`) and/or the final frame (`end_pose`) of `/generate`:
@@ -154,13 +167,19 @@ You can pin a canonical idle pose at frame `0` (`start_pose`) and/or the final f
 
 ---
 
-## 5. CLI Usage (Without the API Server)
+## 5. CLI Usage & Contract Tests
 
 ```bash
 ./kimodo-ctl generate "a person jumps and lands" --duration 3.0 --bvh --output /data/outputs/jump
 ```
 
 Outputs are written to `./data/outputs/jump.npz` and `./data/outputs/jump.bvh`.
+
+Run the offline `motion-api/v1` contract test suite (no GPU or model weights required):
+
+```bash
+uv run --with pytest --with fastapi --with uvicorn --with httpx --with numpy --with scipy --with python-multipart pytest
+```
 
 ---
 

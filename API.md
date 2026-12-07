@@ -1,4 +1,6 @@
-# Kimodo Motion Generation API Reference
+# Kimodo Motion Generation API Reference (`motion-api/v1`)
+
+Implements the uniform `motion-api/v1` container wire contract.
 
 Base URL (default): `http://127.0.0.1:8000`  
 Interactive OpenAPI / Swagger UI: `http://127.0.0.1:8000/docs`
@@ -22,8 +24,8 @@ Interactive OpenAPI / Swagger UI: `http://127.0.0.1:8000/docs`
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Server readiness, loaded model, device/backend, VRAM stats, `available_models` |
-| `GET` | `/skeleton` | Output skeleton metadata (`fps`, `num_joints`, `joint_names`, `joint_parents`, `constraint_types`, `end_effector_presets`) |
+| `GET` | `/health` | Server readiness, `api_version`, `provider`, loaded model, device/backend, VRAM stats, `capabilities`, `available_models` |
+| `GET` | `/skeleton` | Output skeleton metadata (`skeleton_name`, `fps`, `num_joints`, `joint_names`, `joint_parents`, `coordinate_system`, `constraint_types`, `end_effector_presets`) |
 | `GET` | `/files` | List generated `.bvh` and `.npz` files in `/data/outputs` |
 | `GET` | `/files/{filename}` | Download a generated `.bvh` or `.npz` file |
 | `GET` | `/poses` | List saved reference poses in `/data/outputs/poses` |
@@ -36,21 +38,52 @@ Interactive OpenAPI / Swagger UI: `http://127.0.0.1:8000/docs`
 
 ## `GET /health`
 
-Returns server status, hardware/VRAM telemetry, and available Kimodo models.
+Returns server status, `motion-api/v1` provider & capability metadata, hardware/VRAM telemetry, and available Kimodo models. `num_joints` matches the output skeleton reported by `GET /skeleton` (e.g. `77` for SOMA-77).
 
 ```json
 {
   "status": "ready",
+  "api_version": "1.0",
+  "provider": "kimodo",
   "model": "Kimodo-SOMA-RP-v1.2",
+  "available_models": ["kimodo-soma-rp-v1", "..."],
   "device": "xpu:0",
   "backend": "xpu",
   "gpu": "Intel(R) Arc(TM) B580 Graphics",
   "int8_text_encoder": true,
   "fps": 30.0,
-  "num_joints": 30,
+  "num_joints": 77,
   "vram_allocated_mb": 8712.4,
   "vram_total_mb": 12288.0,
-  "available_models": ["kimodo-soma-rp-v1", "..."]
+  "capabilities": {
+    "modes": ["text_to_motion", "pose_conditioned"],
+    "default_mode": "text_to_motion",
+    "formats": ["npz", "links", "json", "bvh"],
+    "supports_prompt": true,
+    "supports_multi_prompt": true,
+    "supports_seed": true,
+    "supports_num_samples": true,
+    "supports_steps": true,
+    "supports_cfg": true,
+    "supports_post_processing": true,
+    "supports_poses": true,
+    "supports_pose_sequence": false,
+    "supports_constraints": true,
+    "supports_bvh": true,
+    "min_frames": 1,
+    "max_frames": 450,
+    "default_num_frames": 90,
+    "default_steps": 50,
+    "extra_params": [
+      "cfg_type",
+      "root_margin",
+      "first_heading_angle",
+      "multi_prompt",
+      "num_transition_frames",
+      "bvh_standard_tpose",
+      "include_bvh"
+    ]
+  }
 }
 ```
 
@@ -58,15 +91,22 @@ Returns server status, hardware/VRAM telemetry, and available Kimodo models.
 
 ## `GET /skeleton`
 
-Returns skeleton joint hierarchy and supported constraint metadata.
+Returns output skeleton identifier, coordinate system, joint hierarchy, and supported constraint metadata.
 
 ```json
 {
+  "skeleton_name": "soma_77",
   "fps": 30.0,
   "num_joints": 77,
   "root_idx": 0,
   "joint_names": ["Hips", "Spine1", "..."],
   "joint_parents": [-1, 0, "..."],
+  "coordinate_system": {
+    "up_axis": "pos_y",
+    "forward_axis": "pos_z",
+    "handedness": "right",
+    "units_to_metres": 1.0
+  },
   "constraint_types": [
     "root2d",
     "fullbody",
@@ -119,27 +159,33 @@ List all saved poses or delete one by name.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
+| `mode` | `"text_to_motion" \| "pose_conditioned"` | `"text_to_motion"` | Generation mode (unsupported modes return HTTP `400` with `unsupported_feature: "mode"`) |
 | `prompt` | `string` | `null` | Single text prompt (provide either `prompt` or `prompts`) |
 | `prompts` | `string[]` | `null` | Multiple prompts (sequential segments if `multi_prompt=true`, or independent batch if `multi_prompt=false`) |
 | `duration` | `float` (`0.5–15.0`) | `3.0` | Duration in seconds (provide at most one of `duration`, `durations`, `num_frames`) |
 | `durations` | `float[]` | `null` | Per-prompt durations in seconds (length must match `prompts`) |
 | `num_frames` | `int \| int[]` (`1–450`) | `null` | Exact frame count or per-prompt frame counts |
-| `multi_prompt` | `bool` | `true` | Stitch `prompts` sequentially (`true`) or generate independent batch samples (`false`) |
-| `num_transition_frames` | `int` (`1–60`) | `5` | Overlapping blend frames between consecutive segments in `multi_prompt=true` mode |
-| `diffusion_steps` | `int` (`5–200`) | `50` | Number of DDIM denoising steps |
 | `num_samples` | `int` (`1–16`) | `1` | Number of samples to generate |
 | `seed` | `int` | `null` | Optional RNG seed |
+| `steps` | `int` (`5–200`) | `50` | Number of DDIM denoising steps (legacy alias `diffusion_steps` also accepted) |
+| `cfg_weight` | `float \| [float, float]` | `null` | CFG scale (`float` for `regular`, `[text_weight, constraint_weight]` for `separated`; alias `cfg_scale` also accepted) |
 | `post_processing` | `bool` | `true` | Apply foot-skating cleanup & root constraint enforcement (disabled automatically for `g1` models) |
-| `root_margin` | `float` (`0.0–2.0`) | `0.04` | Horizontal root deviation margin (meters) before post-processing corrects root motion |
-| `first_heading_angle` | `float \| float[]` | `null` | Initial body heading in radians (`0.0` = `+Z`), scalar or per-sample list |
-| `format` | `"links" \| "bvh" \| "json" \| "npz"` | `"links"` | Output format (`"bvh"` and `"npz"` require `batch_size == 1`) |
-| `filename` | `string` | `null` | Optional filename stem when `format="links"` |
-| `bvh_standard_tpose` | `bool` | `false` | Export BVH with standard T-pose rest pose |
 | `start_pose` | `string \| {file, frame}` | `null` | Shorthand to pin a full-body pose at frame `0` |
 | `end_pose` | `string \| {file, frame}` | `null` | Shorthand to pin a full-body pose at frame `-1` |
+| `context_poses` | `(string \| {file, frame})[]` | `null` | Unsupported by Kimodo (`supports_pose_sequence: false`); returns HTTP `400` with `unsupported_feature: "pose_sequence"` |
+| `target_poses` | `(string \| {file, frame})[]` | `null` | Unsupported by Kimodo (`supports_pose_sequence: false`); returns HTTP `400` with `unsupported_feature: "pose_sequence"` |
 | `constraints` | `Constraint[]` | `null` | List of kinematic constraints (see below) |
-| `cfg_type` | `"separated" \| "regular" \| "nocfg"` | `null` | Classifier-free guidance strategy |
-| `cfg_weight` | `float \| [float, float]` | `null` | CFG scale (`float` for `regular`, `[text_weight, constraint_weight]` for `separated`) |
+| `options` | `object` | `{}` | Provider-specific extras: `cfg_type`, `root_margin`, `first_heading_angle`, `multi_prompt`, `num_transition_frames`, `bvh_standard_tpose`, `include_bvh` |
+| `format` | `"npz" \| "links" \| "json" \| "bvh"` | `"npz"` | Output format (`"npz"` and `"bvh"` require `batch_size == 1`) |
+| `filename` | `string` | `null` | Optional filename stem when `format="links"` |
+
+Legacy top-level Kimodo parameters (`diffusion_steps`, `cfg_type`, `root_margin`, `first_heading_angle`, `multi_prompt`, `num_transition_frames`, `bvh_standard_tpose`) remain accepted alongside `options` for backward compatibility.
+
+### Error Responses
+
+- Unsupported `mode`, `format`, or feature (`context_poses`/`target_poses`): HTTP `400` JSON `{"detail": "...", "unsupported_feature": "<name>"}`
+- Validation error: HTTP `400` or `422`
+- Model still loading: HTTP `503`
 
 ---
 
@@ -291,29 +337,53 @@ curl -s -X POST http://127.0.0.1:8000/generate \
 
 ---
 
-## Response Formats
+## Response Headers & Formats
 
-### `"format": "links"` (default)
+Every successful `POST /generate` response (`npz`, `links`, `json`, `bvh`) includes the following `motion-api/v1` response headers:
+
+- `X-Generation-Time-Ms` — inference time in milliseconds
+- `X-Motion-Provider` — `"kimodo"`
+- `X-Motion-Model` — resolved model id (e.g. `"Kimodo-SOMA-RP-v1.2"`)
+- `X-Motion-Fps` — frame rate (e.g. `"30.0"`)
+- `X-Motion-Num-Frames` — output frame count
+- `X-Motion-Skeleton` — skeleton identifier (e.g. `"soma_77"`)
+
+### `"format": "npz"` (default)
+Returns the binary `.npz` archive directly (`application/octet-stream`, `Content-Disposition: attachment; filename="motion.npz"`) in a single HTTP request (requires `batch_size == 1`). Does **not** generate a `.bvh` file.
+
+Canonical strictly-numeric arrays (all joint arrays match `num_joints`):
+- `posed_joints`: `float32`, `(T, J, 3)` — world joint positions in meters
+- `root_positions`: `float32`, `(T, 3)` — root joint world positions in meters
+- `local_rot_mats`: `float32`, `(T, J, 3, 3)` — local 3×3 rotation matrices (standard T-pose rest frame)
+- `global_rot_mats`: `float32`, `(T, J, 3, 3)` — world 3×3 rotation matrices (standard T-pose rest frame)
+- `foot_contacts`: `bool`, `(T, C)` — foot contact flags (6 channels for SOMA-77)
+- Optional numeric arrays: `smooth_root_pos` (`float32`, `(T, 3)`), `global_root_heading` (`float32`, `(T, 2)`)
+
+### `"format": "links"`
+Saves `.npz` into `/data/outputs` and returns download URLs. `.bvh` is **not** generated by default (`bvh_url: null`, `local_bvh: null`) unless `"options": {"include_bvh": true}` is requested.
 - **Single sample (`batch_size == 1`):**
   ```json
   {
     "id": "motion_1796551200_a1b2c3",
+    "provider": "kimodo",
+    "model": "Kimodo-SOMA-RP-v1.2",
     "prompt": "a person walks briskly",
     "fps": 30.0,
     "num_frames": 120,
     "generation_time_ms": 3042.1,
-    "bvh_url": "http://127.0.0.1:8000/files/motion_1796551200_a1b2c3.bvh",
     "npz_url": "http://127.0.0.1:8000/files/motion_1796551200_a1b2c3.npz",
-    "local_bvh": "motion_1796551200_a1b2c3.bvh",
-    "local_npz": "motion_1796551200_a1b2c3.npz"
+    "local_npz": "motion_1796551200_a1b2c3.npz",
+    "bvh_url": null,
+    "local_bvh": null
   }
   ```
 - **Multiple samples (`batch_size > 1`):**
-  Returns `id`, `prompts`, `fps`, `num_samples`, `generation_time_ms`, and `samples: [{sample_index, id, num_frames, bvh_url, npz_url, local_bvh, local_npz}, ...]`.
+  Returns `id`, `provider`, `model`, `prompts`, `fps`, `num_samples`, `generation_time_ms`, and `samples: [{sample_index, id, num_frames, npz_url, local_npz, bvh_url, local_bvh}, ...]`.
 
 ### `"format": "json"`
-- **Single sample:** Returns `prompt`, `fps`, `num_frames`, `generation_time_ms`, `joint_names`, `joint_parents`, `root_positions`, `posed_joints`, `local_rot_quats_xyzw`, `foot_contacts`, `smooth_root_pos`, and `global_root_heading`.
-- **Multiple samples:** Returns `prompts`, `fps`, `num_samples`, `generation_time_ms`, `joint_names`, `joint_parents`, and `samples: [{sample_index, ...}, ...]`.
+Does **not** generate a `.bvh` file.
+- **Single sample:** Returns `id`, `provider`, `model`, `prompt`, `fps`, `num_frames`, `generation_time_ms`, `joint_names`, `joint_parents`, `root_positions`, `posed_joints`, `local_rot_quats_xyzw`, `foot_contacts`, `smooth_root_pos`, and `global_root_heading`.
+- **Multiple samples:** Returns `id`, `provider`, `model`, `prompts`, `fps`, `num_samples`, `generation_time_ms`, `joint_names`, `joint_parents`, and `samples: [{sample_index, ...}, ...]`.
 
-### `"format": "bvh"` / `"format": "npz"`
-Returns the binary `.npz` or text `.bvh` file directly with `Content-Disposition: attachment` (supported for single-sample requests).
+### `"format": "bvh"`
+Explicitly generates and returns the text `.bvh` file directly with `Content-Disposition: attachment; filename="motion.bvh"` (supported for single-sample requests). Pass `"options": {"bvh_standard_tpose": true}` to export in standard T-pose rest pose.

@@ -95,12 +95,14 @@ Commands:
   build [xpu|cuda]     Build the container image (auto-detects xpu/cuda by default)
   hf-login             Authenticate with Hugging Face inside the container
   build-int8           Download & quantize LLM2Vec-Llama-3-8B to INT8 (~7.5 GiB)
-  serve                Start the FastAPI motion server on port \${KIMODO_PORT:-8000}
+  serve                Start the motion-api/v1 FastAPI server on port \${KIMODO_PORT:-8000}
   generate [args...]   Run kimodo.scripts.generate inside the container
 
 Environment overrides:
   KIMODO_BACKEND=xpu|cuda     Force backend
   KIMODO_PORT=8000            API port
+  KIMODO_MODEL=kimodo-soma-rp Model name or alias to load
+  HF_TOKEN=<token>            Hugging Face access token (optional if using hf-login)
   KIMODO_INT8_GPU=0           Disable INT8 GPU encoder (offload BF16 encoder to CPU)
   LOCAL_CACHE=true            Skip online Hugging Face checks after initial download
 EOF

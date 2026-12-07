@@ -53,7 +53,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import uvicorn  # noqa: E402
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile  # noqa: E402
-from fastapi.responses import FileResponse  # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 from scipy.spatial.transform import Rotation  # noqa: E402
 
@@ -70,7 +70,45 @@ from kimodo.exports.motion_io import load_kimodo_npz, save_kimodo_npz  # noqa: E
 from kimodo.skeleton import SOMASkeleton30, global_rots_to_local_rots  # noqa: E402
 from kimodo.tools import seed_everything  # noqa: E402
 
-OUTPUT_DIR = Path(os.environ.get("KIMODO_OUTPUT_DIR", "/data/outputs"))
+API_VERSION = "1.0"
+PROVIDER_ID = "kimodo"
+COORDINATE_SYSTEM: dict[str, Any] = {
+    "up_axis": "pos_y",
+    "forward_axis": "pos_z",
+    "handedness": "right",
+    "units_to_metres": 1.0,
+}
+CAPABILITIES: dict[str, Any] = {
+    "modes": ["text_to_motion", "pose_conditioned"],
+    "default_mode": "text_to_motion",
+    "formats": ["npz", "links", "json", "bvh"],
+    "supports_prompt": True,
+    "supports_multi_prompt": True,
+    "supports_seed": True,
+    "supports_num_samples": True,
+    "supports_steps": True,
+    "supports_cfg": True,
+    "supports_post_processing": True,
+    "supports_poses": True,
+    "supports_pose_sequence": False,
+    "supports_constraints": True,
+    "supports_bvh": True,
+    "min_frames": 1,
+    "max_frames": 450,
+    "default_num_frames": 90,
+    "default_steps": 50,
+    "extra_params": [
+        "cfg_type",
+        "root_margin",
+        "first_heading_angle",
+        "multi_prompt",
+        "num_transition_frames",
+        "bvh_standard_tpose",
+        "include_bvh",
+    ],
+}
+
+OUTPUT_DIR = Path(os.environ.get("KIMODO_OUTPUT_DIR") or "/data/outputs")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 POSES_DIR = OUTPUT_DIR / "poses"
 POSES_DIR.mkdir(parents=True, exist_ok=True)
@@ -106,7 +144,7 @@ def _vram_stats(device: str) -> tuple[float, float, str]:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    model_name = os.environ.get("KIMODO_MODEL", DEFAULT_MODEL)
+    model_name = os.environ.get("KIMODO_MODEL") or DEFAULT_MODEL
     device = _default_accelerator()
     t0 = time.perf_counter()
     model, resolved = load_model(
@@ -129,6 +167,22 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+class UnsupportedFeatureError(Exception):
+    def __init__(self, feature: str, detail: str, status_code: int = 400):
+        super().__init__(detail)
+        self.feature = feature
+        self.detail = detail
+        self.status_code = status_code
+
+
+@app.exception_handler(UnsupportedFeatureError)
+async def _unsupported_feature_handler(_request: Request, exc: UnsupportedFeatureError):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "unsupported_feature": exc.feature},
+    )
 
 
 class PoseRef(BaseModel):
@@ -225,6 +279,10 @@ ConstraintInput = Annotated[
 
 
 class GenerateRequest(BaseModel):
+    mode: Optional[str] = Field(
+        None,
+        description="Generation mode (default: 'text_to_motion'; supported: 'text_to_motion', 'pose_conditioned').",
+    )
     prompt: Optional[str] = Field(None, min_length=1, description="Single text prompt describing the motion.")
     prompts: Optional[list[str]] = Field(
         None,
@@ -241,36 +299,24 @@ class GenerateRequest(BaseModel):
         None,
         description="Exact frame count or per-prompt list of frame counts (1 - 450).",
     )
-    multi_prompt: bool = Field(
-        True,
-        description="If True, stitch multiple prompts sequentially; if False, generate independent batch samples.",
-    )
-    num_transition_frames: int = Field(
-        5,
-        ge=1,
-        le=60,
-        description="Number of overlapping blend frames between consecutive segments in multi_prompt mode.",
-    )
-    diffusion_steps: int = Field(50, ge=5, le=200, description="Number of denoising steps.")
     num_samples: int = Field(1, ge=1, le=16, description="Number of motion samples to generate.")
     seed: Optional[int] = Field(None, description="Optional RNG seed.")
-    post_processing: bool = Field(True, description="Apply foot-skating post-processing.")
-    root_margin: float = Field(
-        0.04,
-        ge=0.0,
-        le=2.0,
-        description="Horizontal root deviation margin (meters) for post-processing correction.",
-    )
-    first_heading_angle: Optional[Union[float, list[float]]] = Field(
+    steps: Optional[int] = Field(None, ge=5, le=200, description="Number of denoising steps (default 50).")
+    diffusion_steps: Optional[int] = Field(
         None,
-        description="Initial body heading angle in radians (default 0.0, facing +Z).",
+        ge=5,
+        le=200,
+        description="Legacy alias for 'steps' (number of denoising steps).",
     )
-    format: Literal["links", "bvh", "json", "npz"] = Field(
-        "links",
-        description="Output mode: links (saves .bvh + .npz and returns download URLs), bvh, json, or npz.",
+    cfg_weight: Optional[Union[float, list[float]]] = Field(
+        None,
+        description="CFG scale(s): single float for regular, or [text_weight, constraint_weight] for separated.",
     )
-    filename: Optional[str] = Field(None, description="Optional filename stem when format='links'.")
-    bvh_standard_tpose: bool = Field(False, description="Use standard T-pose rest pose for BVH.")
+    cfg_scale: Optional[Union[float, list[float]]] = Field(
+        None,
+        description="Alias for 'cfg_weight'.",
+    )
+    post_processing: Optional[bool] = Field(None, description="Apply foot-skating post-processing (default True).")
     start_pose: Optional[Union[str, PoseRef]] = Field(
         None,
         description="Saved pose name (from /poses) or {file, frame} in /data/outputs to pin at frame 0.",
@@ -279,17 +325,62 @@ class GenerateRequest(BaseModel):
         None,
         description="Saved pose name (from /poses) or {file, frame} in /data/outputs to pin at the final frame.",
     )
+    context_poses: Optional[list[Union[str, PoseRef]]] = Field(
+        None,
+        description="Multi-frame context pose sequence (unsupported by Kimodo; returns HTTP 400).",
+    )
+    target_poses: Optional[list[Union[str, PoseRef]]] = Field(
+        None,
+        description="Multi-frame target pose sequence (unsupported by Kimodo; returns HTTP 400).",
+    )
     constraints: Optional[list[ConstraintInput]] = Field(
         None,
         description="List of Kimodo kinematic constraints (root2d, fullbody, left-hand, right-hand, left-foot, right-foot, end-effector).",
     )
+    options: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Provider-specific extras: cfg_type, root_margin, first_heading_angle, "
+            "multi_prompt, num_transition_frames, bvh_standard_tpose, include_bvh."
+        ),
+    )
+    format: str = Field(
+        "npz",
+        description="Output format: npz (default), links, json, or bvh.",
+    )
+    filename: Optional[str] = Field(None, description="Optional filename stem when format='links'.")
+    # Legacy top-level Kimodo options (still accepted for backward compatibility)
+    multi_prompt: Optional[bool] = Field(
+        None,
+        description="Legacy top-level alias for options.multi_prompt (default True).",
+    )
+    num_transition_frames: Optional[int] = Field(
+        None,
+        ge=1,
+        le=60,
+        description="Legacy top-level alias for options.num_transition_frames (default 5).",
+    )
+    root_margin: Optional[float] = Field(
+        None,
+        ge=0.0,
+        le=2.0,
+        description="Legacy top-level alias for options.root_margin (default 0.04).",
+    )
+    first_heading_angle: Optional[Union[float, list[float]]] = Field(
+        None,
+        description="Legacy top-level alias for options.first_heading_angle (default None).",
+    )
+    bvh_standard_tpose: Optional[bool] = Field(
+        None,
+        description="Legacy top-level alias for options.bvh_standard_tpose (default False).",
+    )
     cfg_type: Optional[Literal["separated", "regular", "nocfg"]] = Field(
         None,
-        description="Classifier-free guidance mode: separated, regular, or nocfg.",
+        description="Legacy top-level alias for options.cfg_type ('separated', 'regular', or 'nocfg').",
     )
-    cfg_weight: Optional[Union[float, list[float]]] = Field(
+    include_bvh: Optional[bool] = Field(
         None,
-        description="CFG scale(s): single float for regular, or [text_weight, constraint_weight] for separated.",
+        description="Optional alias for options.include_bvh (generate .bvh alongside .npz for format='links').",
     )
 
 
@@ -390,7 +481,114 @@ def _resolve_frame_indices(indices: list[int], total_frames: int) -> list[int]:
     return resolved
 
 
-def _resolve_prompts_and_frames(req: GenerateRequest, fps: float) -> tuple[list[str], list[int], int, int]:
+def _resolve_generate_options(req: GenerateRequest) -> dict[str, Any]:
+    mode = req.mode if req.mode is not None else CAPABILITIES["default_mode"]
+    if mode not in CAPABILITIES["modes"]:
+        raise UnsupportedFeatureError(
+            "mode",
+            f"Unsupported mode '{mode}'. Supported modes: {CAPABILITIES['modes']}.",
+        )
+
+    if req.format not in CAPABILITIES["formats"]:
+        raise UnsupportedFeatureError(
+            "format",
+            f"Unsupported format '{req.format}'. Supported formats: {CAPABILITIES['formats']}.",
+        )
+
+    if req.context_poses or req.target_poses:
+        raise UnsupportedFeatureError(
+            "pose_sequence",
+            "Pose sequences ('context_poses'/'target_poses') are not supported by Kimodo; "
+            "use 'start_pose', 'end_pose', or 'constraints'.",
+        )
+
+    if req.steps is not None and req.diffusion_steps is not None and req.steps != req.diffusion_steps:
+        raise HTTPException(
+            status_code=400,
+            detail="Conflicting values for 'steps' and 'diffusion_steps'.",
+        )
+    steps = (
+        req.steps
+        if req.steps is not None
+        else (req.diffusion_steps if req.diffusion_steps is not None else CAPABILITIES["default_steps"])
+    )
+
+    if req.cfg_weight is not None and req.cfg_scale is not None and req.cfg_weight != req.cfg_scale:
+        raise HTTPException(
+            status_code=400,
+            detail="Conflicting values for 'cfg_weight' and 'cfg_scale'.",
+        )
+    cfg_weight = req.cfg_weight if req.cfg_weight is not None else req.cfg_scale
+    post_processing = True if req.post_processing is None else req.post_processing
+
+    opts = req.options or {}
+    cfg_type = req.cfg_type if req.cfg_type is not None else opts.get("cfg_type")
+    if cfg_type is not None and cfg_type not in ("separated", "regular", "nocfg"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid cfg_type '{cfg_type}'; expected 'separated', 'regular', or 'nocfg'.",
+        )
+
+    raw_root_margin = req.root_margin if req.root_margin is not None else opts.get("root_margin", 0.04)
+    if isinstance(raw_root_margin, bool) or not isinstance(raw_root_margin, (int, float)):
+        raise HTTPException(status_code=400, detail="root_margin must be a float between 0.0 and 2.0.")
+    root_margin = float(raw_root_margin)
+    if root_margin < 0.0 or root_margin > 2.0:
+        raise HTTPException(status_code=400, detail=f"root_margin must be between 0.0 and 2.0, got {root_margin}.")
+
+    first_heading_angle = (
+        req.first_heading_angle if req.first_heading_angle is not None else opts.get("first_heading_angle")
+    )
+
+    multi_prompt = req.multi_prompt if req.multi_prompt is not None else opts.get("multi_prompt", True)
+    if not isinstance(multi_prompt, bool):
+        raise HTTPException(status_code=400, detail="multi_prompt must be a boolean.")
+
+    raw_transition = (
+        req.num_transition_frames
+        if req.num_transition_frames is not None
+        else opts.get("num_transition_frames", 5)
+    )
+    if isinstance(raw_transition, bool) or not isinstance(raw_transition, int):
+        raise HTTPException(status_code=400, detail="num_transition_frames must be an integer between 1 and 60.")
+    if raw_transition < 1 or raw_transition > 60:
+        raise HTTPException(
+            status_code=400,
+            detail=f"num_transition_frames must be between 1 and 60, got {raw_transition}.",
+        )
+
+    bvh_standard_tpose = (
+        req.bvh_standard_tpose if req.bvh_standard_tpose is not None else opts.get("bvh_standard_tpose", False)
+    )
+    if not isinstance(bvh_standard_tpose, bool):
+        raise HTTPException(status_code=400, detail="bvh_standard_tpose must be a boolean.")
+
+    include_bvh = req.include_bvh if req.include_bvh is not None else opts.get("include_bvh", False)
+    if not isinstance(include_bvh, bool):
+        raise HTTPException(status_code=400, detail="include_bvh must be a boolean.")
+
+    return {
+        "mode": mode,
+        "steps": steps,
+        "cfg_type": cfg_type,
+        "cfg_weight": cfg_weight,
+        "post_processing": post_processing,
+        "root_margin": root_margin,
+        "first_heading_angle": first_heading_angle,
+        "multi_prompt": multi_prompt,
+        "num_transition_frames": raw_transition,
+        "bvh_standard_tpose": bvh_standard_tpose,
+        "include_bvh": include_bvh,
+    }
+
+
+def _resolve_prompts_and_frames(
+    req: GenerateRequest,
+    fps: float,
+    *,
+    multi_prompt: bool = True,
+    num_transition_frames: int = 5,
+) -> tuple[list[str], list[int], int, int]:
     if (req.prompt is None) == (req.prompts is None):
         raise HTTPException(status_code=400, detail="Provide exactly one of 'prompt' or 'prompts'.")
 
@@ -433,12 +631,12 @@ def _resolve_prompts_and_frames(req: GenerateRequest, fps: float) -> tuple[list[
         d = req.duration if req.duration is not None else 3.0
         frame_list = [max(1, int(round(d * fps)))] * len(prompt_list)
 
-    if req.multi_prompt:
-        if len(prompt_list) > 1 and req.num_transition_frames >= min(frame_list):
+    if multi_prompt:
+        if len(prompt_list) > 1 and num_transition_frames >= min(frame_list):
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    f"num_transition_frames ({req.num_transition_frames}) must be less than "
+                    f"num_transition_frames ({num_transition_frames}) must be less than "
                     f"the shortest segment ({min(frame_list)} frames)."
                 ),
             )
@@ -723,23 +921,58 @@ def _get_output_skeleton(model, device: str):
     return sk
 
 
+def _resolve_skeleton_name(sk, resolved_model: Optional[str] = None) -> str:
+    cls_name = type(sk).__name__.lower()
+    nbjoints = int(getattr(sk, "nbjoints", 0))
+    model_lower = (resolved_model or "").lower()
+    if "soma" in cls_name or "soma" in model_lower:
+        if nbjoints == 77 or "77" in cls_name:
+            return "soma_77"
+        if nbjoints == 30 or "30" in cls_name:
+            return "soma_30"
+        return f"soma_{nbjoints}" if nbjoints else "soma"
+    if "smplx" in cls_name or "smplx" in model_lower:
+        return "smplx"
+    if "smplh" in cls_name or "smplh" in model_lower:
+        return f"smplh_{nbjoints}" if nbjoints else "smplh"
+    if "g1" in cls_name or "g1" in model_lower:
+        return "unitree_g1"
+    return f"{cls_name}_{nbjoints}" if nbjoints else cls_name
+
+
+def _infer_default_num_joints(model_name: str) -> int:
+    lower = (model_name or "").lower()
+    if "soma" in lower:
+        return 77
+    if "smplx" in lower:
+        return 22
+    if "g1" in lower:
+        return 34
+    return 0
+
+
 @app.get("/health")
 def health():
     model = _STATE["model"]
     device = _STATE["device"] or _default_accelerator()
     alloc_mb, total_mb, gpu_name = _vram_stats(device)
+    output_sk = _get_output_skeleton(model, device) if model is not None else None
+    active_model = _STATE["resolved_model"] or os.environ.get("KIMODO_MODEL") or DEFAULT_MODEL
     return {
         "status": "ready" if model is not None else "loading",
-        "model": _STATE["resolved_model"],
+        "api_version": API_VERSION,
+        "provider": PROVIDER_ID,
+        "model": active_model,
+        "available_models": list(AVAILABLE_MODELS),
         "device": device,
         "backend": "xpu" if _xpu_active else ("cuda" if device.startswith("cuda") else "cpu"),
         "gpu": gpu_name,
         "int8_text_encoder": _use_int8_gpu,
-        "fps": float(model.fps) if model is not None else None,
-        "num_joints": int(model.skeleton.nbjoints) if model is not None else None,
+        "fps": float(model.fps) if model is not None else 30.0,
+        "num_joints": int(output_sk.nbjoints) if output_sk is not None else _infer_default_num_joints(active_model),
         "vram_allocated_mb": round(alloc_mb, 1),
         "vram_total_mb": round(total_mb, 1),
-        "available_models": list(AVAILABLE_MODELS),
+        "capabilities": dict(CAPABILITIES),
     }
 
 
@@ -752,11 +985,13 @@ def skeleton_info():
     joint_names = list(getattr(sk, "bone_order_names", []))
     joint_parents = [int(p) for p in sk.joint_parents.tolist()]
     return {
+        "skeleton_name": _resolve_skeleton_name(sk, _STATE["resolved_model"]),
         "fps": float(model.fps),
         "num_joints": int(sk.nbjoints),
         "root_idx": int(sk.root_idx),
         "joint_names": joint_names,
         "joint_parents": joint_parents,
+        "coordinate_system": dict(COORDINATE_SYSTEM),
         "constraint_types": list(TYPE_TO_CLASS.keys()),
         "end_effector_presets": {
             k: list(cls.joint_names)
@@ -856,6 +1091,40 @@ def _slice_sample(output: dict[str, Any], index: int, batch_size: int) -> dict[s
     }
 
 
+def _canonicalize_npz_sample(
+    output: dict[str, Any],
+    index: int,
+    batch_size: int,
+    expected_num_joints: int,
+    root_idx: int = 0,
+) -> dict[str, np.ndarray]:
+    sliced = _slice_sample(output, index, batch_size)
+    canonical: dict[str, np.ndarray] = {}
+    for key, value in sliced.items():
+        arr = value.detach().cpu().numpy() if hasattr(value, "detach") else np.asarray(value)
+        if arr.dtype.kind not in ("b", "i", "u", "f"):
+            continue
+        # Drop joint-indexed arrays whose joint count mismatches the output skeleton
+        # (e.g. Kimodo SOMA77's posed_joints_norootpos which stays at 30 joints).
+        if arr.ndim >= 3 and arr.shape[1] != expected_num_joints:
+            continue
+        if key == "foot_contacts":
+            canonical[key] = arr.astype(np.bool_, copy=False)
+        elif arr.dtype.kind == "f":
+            canonical[key] = arr.astype(np.float32, copy=False)
+        else:
+            canonical[key] = arr
+
+    if "root_positions" not in canonical and "posed_joints" in canonical:
+        canonical["root_positions"] = canonical["posed_joints"][:, root_idx, :].astype(np.float32, copy=False)
+
+    for float_key in ("posed_joints", "root_positions", "local_rot_mats", "global_rot_mats"):
+        if float_key in canonical:
+            canonical[float_key] = canonical[float_key].astype(np.float32, copy=False)
+
+    return canonical
+
+
 def _save_sample_files(
     output: dict[str, Any],
     index: int,
@@ -865,37 +1134,56 @@ def _save_sample_files(
     sk,
     device: str,
     standard_tpose: bool,
-) -> tuple[str, str]:
-    bvh_name = f"{stem}.bvh"
+    *,
+    include_bvh: bool = False,
+) -> tuple[Optional[str], str]:
     npz_name = f"{stem}.npz"
-    joints_pos = torch.from_numpy(output["posed_joints"][index]).to(device)
-    joints_rot = torch.from_numpy(output["global_rot_mats"][index]).to(device)
-    local_rot_mats = global_rots_to_local_rots(joints_rot, sk)
-    root_positions = joints_pos[:, sk.root_idx, :]
-    save_motion_bvh(
-        str(OUTPUT_DIR / bvh_name),
-        local_rot_mats,
-        root_positions,
-        skeleton=sk,
-        fps=model.fps,
-        standard_tpose=standard_tpose,
+    canonical = _canonicalize_npz_sample(
+        output,
+        index,
+        batch_size,
+        expected_num_joints=int(sk.nbjoints),
+        root_idx=int(sk.root_idx),
     )
-    save_kimodo_npz(str(OUTPUT_DIR / npz_name), _slice_sample(output, index, batch_size))
+    save_kimodo_npz(str(OUTPUT_DIR / npz_name), canonical)
+
+    bvh_name: Optional[str] = None
+    if include_bvh:
+        bvh_name = f"{stem}.bvh"
+        joints_pos = torch.from_numpy(output["posed_joints"][index]).to(device)
+        joints_rot = torch.from_numpy(output["global_rot_mats"][index]).to(device)
+        local_rot_mats = global_rots_to_local_rots(joints_rot, sk)
+        root_positions = joints_pos[:, sk.root_idx, :]
+        save_motion_bvh(
+            str(OUTPUT_DIR / bvh_name),
+            local_rot_mats,
+            root_positions,
+            skeleton=sk,
+            fps=model.fps,
+            standard_tpose=standard_tpose,
+        )
     return bvh_name, npz_name
 
 
-def _build_json_sample(output: dict[str, Any], index: int) -> dict[str, Any]:
+def _build_json_sample(output: dict[str, Any], index: int, root_idx: int = 0) -> dict[str, Any]:
     local_rots = output["local_rot_mats"][index]
+    posed_joints = output["posed_joints"][index]
+    root_positions = (
+        output["root_positions"][index]
+        if "root_positions" in output
+        else posed_joints[:, root_idx, :]
+    )
     quats_xyzw = Rotation.from_matrix(local_rots.reshape(-1, 3, 3)).as_quat().reshape(
         local_rots.shape[0], local_rots.shape[1], 4
     )
     sample: dict[str, Any] = {
         "num_frames": int(local_rots.shape[0]),
-        "root_positions": np.round(output["root_positions"][index], 5).tolist(),
-        "posed_joints": np.round(output["posed_joints"][index], 5).tolist(),
+        "root_positions": np.round(root_positions, 5).tolist(),
+        "posed_joints": np.round(posed_joints, 5).tolist(),
         "local_rot_quats_xyzw": np.round(quats_xyzw, 5).tolist(),
-        "foot_contacts": output["foot_contacts"][index].tolist(),
     }
+    if "foot_contacts" in output:
+        sample["foot_contacts"] = np.asarray(output["foot_contacts"][index], dtype=np.bool_).tolist()
     if "smooth_root_pos" in output:
         sample["smooth_root_pos"] = np.round(output["smooth_root_pos"][index], 5).tolist()
     if "global_root_heading" in output:
@@ -909,9 +1197,15 @@ def generate(req: GenerateRequest, request: Request):
     if model is None:
         raise HTTPException(status_code=503, detail="Model is still loading.")
 
+    opts = _resolve_generate_options(req)
     device = _STATE["device"]
-    prompt_list, frame_list, total_frames, expected_batch = _resolve_prompts_and_frames(req, float(model.fps))
-    cfg_kwargs = _resolve_cfg(req.cfg_type, req.cfg_weight)
+    prompt_list, frame_list, total_frames, expected_batch = _resolve_prompts_and_frames(
+        req,
+        float(model.fps),
+        multi_prompt=opts["multi_prompt"],
+        num_transition_frames=opts["num_transition_frames"],
+    )
+    cfg_kwargs = _resolve_cfg(opts["cfg_type"], opts["cfg_weight"])
 
     if expected_batch > 1 and req.format in ("bvh", "npz"):
         raise HTTPException(
@@ -920,16 +1214,17 @@ def generate(req: GenerateRequest, request: Request):
         )
 
     first_heading_t = None
-    if req.first_heading_angle is not None:
-        if isinstance(req.first_heading_angle, list):
-            if len(req.first_heading_angle) != expected_batch:
+    first_heading_angle = opts["first_heading_angle"]
+    if first_heading_angle is not None:
+        if isinstance(first_heading_angle, list):
+            if len(first_heading_angle) != expected_batch:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"len(first_heading_angle)={len(req.first_heading_angle)} must match batch size {expected_batch}.",
+                    detail=f"len(first_heading_angle)={len(first_heading_angle)} must match batch size {expected_batch}.",
                 )
-            first_heading_t = torch.tensor(req.first_heading_angle, dtype=torch.float32, device=device)
+            first_heading_t = torch.tensor(first_heading_angle, dtype=torch.float32, device=device)
         else:
-            first_heading_t = torch.tensor(float(req.first_heading_angle), dtype=torch.float32, device=device)
+            first_heading_t = torch.tensor(float(first_heading_angle), dtype=torch.float32, device=device)
 
     with _STATE["lock"]:
         constraint_lst = _build_constraints(
@@ -944,20 +1239,20 @@ def generate(req: GenerateRequest, request: Request):
         if req.seed is not None:
             seed_everything(req.seed)
 
-        use_postprocess = False if "g1" in (_STATE["resolved_model"] or "") else req.post_processing
+        use_postprocess = False if "g1" in (_STATE["resolved_model"] or "") else opts["post_processing"]
         model_kwargs: dict[str, Any] = {
             "constraint_lst": constraint_lst,
-            "num_denoising_steps": req.diffusion_steps,
-            "num_transition_frames": req.num_transition_frames,
+            "num_denoising_steps": opts["steps"],
+            "num_transition_frames": opts["num_transition_frames"],
             "post_processing": use_postprocess,
-            "root_margin": req.root_margin,
+            "root_margin": opts["root_margin"],
             "return_numpy": True,
             **cfg_kwargs,
         }
         if first_heading_t is not None:
             model_kwargs["first_heading_angle"] = first_heading_t
 
-        if req.multi_prompt:
+        if opts["multi_prompt"]:
             model_kwargs["multi_prompt"] = True
             model_kwargs["num_samples"] = req.num_samples
             call_prompts: Union[str, list[str]] = prompt_list
@@ -980,61 +1275,94 @@ def generate(req: GenerateRequest, request: Request):
         _sync_device(device)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    headers = {"X-Generation-Time-Ms": f"{elapsed_ms:.1f}"}
+    sk = _get_output_skeleton(model, device)
+    resolved_model = _STATE["resolved_model"]
+    skeleton_name = _resolve_skeleton_name(sk, resolved_model)
     batch_size = int(output["posed_joints"].shape[0])
+    num_frames_out = int(output["posed_joints"].shape[1])
     primary_prompt = prompt_list[0] if len(prompt_list) == 1 else " | ".join(prompt_list)
+    headers = {
+        "X-Generation-Time-Ms": f"{elapsed_ms:.1f}",
+        "X-Motion-Provider": PROVIDER_ID,
+        "X-Motion-Model": str(resolved_model or ""),
+        "X-Motion-Fps": str(float(model.fps)),
+        "X-Motion-Num-Frames": str(num_frames_out),
+        "X-Motion-Skeleton": skeleton_name,
+    }
+
+    stem = re.sub(r"[^a-zA-Z0-9_-]", "_", req.filename) if req.filename else ""
+    if not stem:
+        stem = f"motion_{int(time.time())}_{uuid.uuid4().hex[:6]}"
 
     if req.format == "links":
-        stem = re.sub(r"[^a-zA-Z0-9_-]", "_", req.filename) if req.filename else ""
-        if not stem:
-            stem = f"motion_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-        sk = _get_output_skeleton(model, device)
         base = str(request.base_url).rstrip("/")
+        include_bvh = opts["include_bvh"]
 
         if batch_size == 1:
             bvh_name, npz_name = _save_sample_files(
-                output, 0, batch_size, stem, model, sk, device, req.bvh_standard_tpose
+                output,
+                0,
+                batch_size,
+                stem,
+                model,
+                sk,
+                device,
+                opts["bvh_standard_tpose"],
+                include_bvh=include_bvh,
             )
-            return {
+            payload = {
                 "id": stem,
+                "provider": PROVIDER_ID,
+                "model": resolved_model,
                 "prompt": primary_prompt,
                 "fps": float(model.fps),
-                "num_frames": int(output["posed_joints"].shape[1]),
+                "num_frames": num_frames_out,
                 "generation_time_ms": round(elapsed_ms, 1),
-                "bvh_url": f"{base}/files/{bvh_name}",
                 "npz_url": f"{base}/files/{npz_name}",
-                "local_bvh": bvh_name,
                 "local_npz": npz_name,
+                "bvh_url": f"{base}/files/{bvh_name}" if bvh_name is not None else None,
+                "local_bvh": bvh_name,
             }
+            return JSONResponse(content=payload, headers=headers)
 
         samples = []
         for idx in range(batch_size):
             sample_stem = f"{stem}_{idx}"
             bvh_name, npz_name = _save_sample_files(
-                output, idx, batch_size, sample_stem, model, sk, device, req.bvh_standard_tpose
+                output,
+                idx,
+                batch_size,
+                sample_stem,
+                model,
+                sk,
+                device,
+                opts["bvh_standard_tpose"],
+                include_bvh=include_bvh,
             )
             samples.append(
                 {
                     "sample_index": idx,
                     "id": sample_stem,
-                    "num_frames": int(output["posed_joints"].shape[1]),
-                    "bvh_url": f"{base}/files/{bvh_name}",
+                    "num_frames": num_frames_out,
                     "npz_url": f"{base}/files/{npz_name}",
-                    "local_bvh": bvh_name,
                     "local_npz": npz_name,
+                    "bvh_url": f"{base}/files/{bvh_name}" if bvh_name is not None else None,
+                    "local_bvh": bvh_name,
                 }
             )
-        return {
+        payload = {
             "id": stem,
+            "provider": PROVIDER_ID,
+            "model": resolved_model,
             "prompts": prompt_list,
             "fps": float(model.fps),
             "num_samples": batch_size,
             "generation_time_ms": round(elapsed_ms, 1),
             "samples": samples,
         }
+        return JSONResponse(content=payload, headers=headers)
 
     if req.format == "bvh":
-        sk = _get_output_skeleton(model, device)
         joints_pos = torch.from_numpy(output["posed_joints"][0]).to(device)
         joints_rot = torch.from_numpy(output["global_rot_mats"][0]).to(device)
         local_rot_mats = global_rots_to_local_rots(joints_rot, sk)
@@ -1048,7 +1376,7 @@ def generate(req: GenerateRequest, request: Request):
                 root_positions,
                 skeleton=sk,
                 fps=model.fps,
-                standard_tpose=req.bvh_standard_tpose,
+                standard_tpose=opts["bvh_standard_tpose"],
             )
             with open(tmp_path, "rb") as f:
                 data = f.read()
@@ -1059,25 +1387,27 @@ def generate(req: GenerateRequest, request: Request):
         return Response(content=data, media_type="text/plain; charset=utf-8", headers=headers)
 
     if req.format == "npz":
-        single = _slice_sample(output, 0, batch_size)
-        with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as tmp:
-            tmp_path = tmp.name
-        try:
-            save_kimodo_npz(tmp_path, single)
-            with open(tmp_path, "rb") as f:
-                data = f.read()
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        canonical = _canonicalize_npz_sample(
+            output,
+            0,
+            batch_size,
+            expected_num_joints=int(sk.nbjoints),
+            root_idx=int(sk.root_idx),
+        )
+        buf = io.BytesIO()
+        np.savez(buf, **canonical)
         headers["Content-Disposition"] = 'attachment; filename="motion.npz"'
-        return Response(content=data, media_type="application/octet-stream", headers=headers)
+        return Response(content=buf.getvalue(), media_type="application/octet-stream", headers=headers)
 
-    sk = _get_output_skeleton(model, device)
     joint_names = list(getattr(sk, "bone_order_names", []))
     joint_parents = [int(p) for p in sk.joint_parents.tolist()]
+    root_idx = int(sk.root_idx)
     if batch_size == 1:
-        sample = _build_json_sample(output, 0)
-        return {
+        sample = _build_json_sample(output, 0, root_idx=root_idx)
+        payload = {
+            "id": stem,
+            "provider": PROVIDER_ID,
+            "model": resolved_model,
             "prompt": primary_prompt,
             "fps": float(model.fps),
             "generation_time_ms": round(elapsed_ms, 1),
@@ -1085,19 +1415,27 @@ def generate(req: GenerateRequest, request: Request):
             "joint_parents": joint_parents,
             **sample,
         }
+        return JSONResponse(content=payload, headers=headers)
 
-    return {
+    payload = {
+        "id": stem,
+        "provider": PROVIDER_ID,
+        "model": resolved_model,
         "prompts": prompt_list,
         "fps": float(model.fps),
         "num_samples": batch_size,
         "generation_time_ms": round(elapsed_ms, 1),
         "joint_names": joint_names,
         "joint_parents": joint_parents,
-        "samples": [{"sample_index": idx, **_build_json_sample(output, idx)} for idx in range(batch_size)],
+        "samples": [
+            {"sample_index": idx, **_build_json_sample(output, idx, root_idx=root_idx)}
+            for idx in range(batch_size)
+        ],
     }
+    return JSONResponse(content=payload, headers=headers)
 
 
 if __name__ == "__main__":
-    host = os.environ.get("KIMODO_HOST", "0.0.0.0")
-    port = int(os.environ.get("KIMODO_PORT", "8000"))
+    host = os.environ.get("KIMODO_HOST") or "0.0.0.0"
+    port = int(os.environ.get("KIMODO_PORT") or "8000")
     uvicorn.run(app, host=host, port=port, log_level="info")

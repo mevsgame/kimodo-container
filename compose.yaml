@@ -14,6 +14,8 @@ services:
     volumes:
       - ./data:/data
     environment:
+      - KIMODO_MODEL
+      - HF_TOKEN
       - KIMODO_INT8_GPU=${KIMODO_INT8_GPU:-1}
       - TEXT_ENCODER_DEVICE=${TEXT_ENCODER_DEVICE:-}
       - LOCAL_CACHE=${LOCAL_CACHE:-false}
@@ -37,6 +39,8 @@ services:
     volumes:
       - ./data:/data
     environment:
+      - KIMODO_MODEL
+      - HF_TOKEN
       - KIMODO_INT8_GPU=${KIMODO_INT8_GPU:-1}
       - TEXT_ENCODER_DEVICE=${TEXT_ENCODER_DEVICE:-}
       - LOCAL_CACHE=${LOCAL_CACHE:-false}
