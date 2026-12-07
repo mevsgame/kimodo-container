@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import torch
+
+_ORIG_FACTORIES: dict = {}
+_WRAPPED_FACTORIES: dict = {}
 
 
 def _rewrite_device_arg(arg):
@@ -144,11 +148,28 @@ def patch_tensor_factories() -> None:
         return
     for fn_name in ("zeros", "ones", "empty", "randn", "rand", "full", "tensor", "arange", "linspace"):
         orig_fn = getattr(torch, fn_name)
+        _ORIG_FACTORIES[fn_name] = orig_fn
 
         @functools.wraps(orig_fn)
         def _wrapped_factory(*args, _orig=orig_fn, **kwargs):
             args, kwargs = _rewrite_args_kwargs(args, kwargs)
             return _orig(*args, **kwargs)
 
+        _WRAPPED_FACTORIES[fn_name] = _wrapped_factory
         setattr(torch, fn_name, _wrapped_factory)
     torch._xpu_factories_patched = True
+
+
+@contextlib.contextmanager
+def suspend_tensor_factory_patches():
+    """Temporarily restore original torch tensor factories (e.g. during HF meta-device init)."""
+    if not _ORIG_FACTORIES:
+        yield
+        return
+    for fn_name, orig_fn in _ORIG_FACTORIES.items():
+        setattr(torch, fn_name, orig_fn)
+    try:
+        yield
+    finally:
+        for fn_name, wrapped_fn in _WRAPPED_FACTORIES.items():
+            setattr(torch, fn_name, wrapped_fn)

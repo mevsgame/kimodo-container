@@ -187,6 +187,110 @@ def _patch_single_frame_velocity() -> None:
             module.compute_vel_xyz = _compute_vel_xyz
 
 
+def _patch_llm2vec_from_pretrained() -> None:
+    """Fix LLM2Vec loading under transformers 5.1+ and xpu_cuda_shim tensor factory patches.
+
+    1. Suspend xpu_cuda_shim tensor factory patches during model load so
+       transformers' meta-device buffer materialization does not leave
+       rotary_emb.inv_freq as uninitialized heap garbage / NaNs.
+    2. When base_model_name_or_path is a PEFT adapter repo (e.g.
+       LLM2Vec-Meta-Llama-3-8B-Instruct-mntp), load the underlying base model
+       directly into LlamaBiModel/etc. and apply PeftModel.from_pretrained()
+       explicitly instead of relying on transformers' auto-PEFT loader, which
+       drops base_model.model.layers.* LoRA weights in transformers 5.1.0.
+    """
+    import json
+    import os
+
+    from huggingface_hub import hf_hub_download
+    from peft import PeftModel
+    from transformers import AutoConfig, AutoTokenizer
+
+    from kimodo.model.llm2vec.llm2vec import LLM2Vec
+    from xpu_cuda_shim import suspend_tensor_factory_patches
+
+    orig_from_pretrained = LLM2Vec.from_pretrained.__func__
+
+    def _read_repo_json(repo_or_dir: str, filename: str, cache_dir: str | None) -> dict | None:
+        local_path = os.path.join(repo_or_dir, filename)
+        if os.path.isfile(local_path):
+            with open(local_path, "r") as f:
+                return json.load(f)
+        try:
+            downloaded = hf_hub_download(repo_or_dir, filename, cache_dir=cache_dir)
+        except Exception:
+            return None
+        with open(downloaded, "r") as f:
+            return json.load(f)
+
+    def _from_pretrained(
+        cls,
+        base_model_name_or_path,
+        peft_model_name_or_path=None,
+        merge_peft=False,
+        enable_bidirectional=True,
+        **kwargs,
+    ):
+        with suspend_tensor_factory_patches():
+            cache_dir = kwargs.get("cache_dir")
+            adapter_cfg = _read_repo_json(base_model_name_or_path, "adapter_config.json", cache_dir)
+            underlying_base = adapter_cfg.get("base_model_name_or_path") if adapter_cfg else None
+
+            if underlying_base:
+                keys = ["pooling_mode", "max_length", "doc_max_length", "skip_instruction"]
+                encoder_args = {key: kwargs.pop(key, None) for key in keys if kwargs.get(key) is not None}
+
+                tokenizer = AutoTokenizer.from_pretrained(base_model_name_or_path, cache_dir=cache_dir)
+                tokenizer.pad_token = tokenizer.eos_token
+                tokenizer.padding_side = "left"
+
+                config = kwargs.pop("config", None) or AutoConfig.from_pretrained(
+                    base_model_name_or_path, cache_dir=cache_dir
+                )
+                model_class = cls._get_model_class(
+                    config.__class__.__name__, enable_bidirectional=enable_bidirectional
+                )
+                model = model_class.from_pretrained(underlying_base, config=config, **kwargs)
+                model.config._name_or_path = underlying_base
+
+                model = PeftModel.from_pretrained(model, base_model_name_or_path)
+                model = model.merge_and_unload()
+
+                if peft_model_name_or_path is not None:
+                    model = PeftModel.from_pretrained(model, peft_model_name_or_path)
+                    if merge_peft:
+                        model = model.merge_and_unload()
+
+                l2v_config = {}
+                config_addr = (
+                    peft_model_name_or_path if peft_model_name_or_path is not None else base_model_name_or_path
+                )
+                loaded_l2v_cfg = _read_repo_json(config_addr, "llm2vec_config.json", cache_dir)
+                if loaded_l2v_cfg:
+                    l2v_config.update(loaded_l2v_cfg)
+                for key, value in encoder_args.items():
+                    l2v_config[key] = value
+
+                instance = cls(model=model, tokenizer=tokenizer, **l2v_config)
+            else:
+                instance = orig_from_pretrained(
+                    cls,
+                    base_model_name_or_path,
+                    peft_model_name_or_path=peft_model_name_or_path,
+                    merge_peft=merge_peft,
+                    enable_bidirectional=enable_bidirectional,
+                    **kwargs,
+                )
+
+        for name, buf in instance.model.named_buffers():
+            if buf.is_floating_point() and (buf.isnan().any() or buf.isinf().any()):
+                raise RuntimeError(f"LLM2Vec buffer '{name}' contains NaN/Inf after load")
+
+        return instance
+
+    LLM2Vec.from_pretrained = classmethod(_from_pretrained)
+
+
 def install_kimodo_patches() -> None:
     """Install all runtime patches for upstream Kimodo bugs (idempotent)."""
     global _PATCHED
@@ -196,4 +300,5 @@ def install_kimodo_patches() -> None:
     _patch_short_clip_smooth_root()
     _patch_empty_constraint_crops()
     _patch_single_frame_velocity()
+    _patch_llm2vec_from_pretrained()
     _PATCHED = True
