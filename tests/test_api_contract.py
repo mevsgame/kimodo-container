@@ -1347,3 +1347,34 @@ def test_health_startup_heartbeat_states(env):
     finally:
         srv._STATE["model"] = orig_model
         srv._set_startup("ready", "Ready")
+
+
+def test_int8_cache_exists_rejects_truncated_zip_without_data0(tmp_path):
+    import importlib.util
+    import zipfile
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "_real_int8_text_encoder",
+        Path(__file__).resolve().parent.parent / "src" / "int8_text_encoder.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / mod.META_FILENAME).write_text("{}", encoding="utf-8")
+    sd_path = tmp_path / mod.STATE_DICT_FILENAME
+
+    # Non-zip or truncated zip missing data/0 must return False
+    sd_path.write_bytes(b"not a zip")
+    assert not mod.int8_cache_exists(tmp_path)
+
+    with zipfile.ZipFile(sd_path, "w") as zf:
+        zf.writestr("int8_state_dict/data.pkl", b"header-only")
+    assert not mod.int8_cache_exists(tmp_path)
+
+    with zipfile.ZipFile(sd_path, "w") as zf:
+        zf.writestr("int8_state_dict/data.pkl", b"header")
+        zf.writestr("int8_state_dict/data/0", b"tensor-bytes")
+    assert mod.int8_cache_exists(tmp_path)

@@ -6,6 +6,7 @@ import gc
 import json
 import os
 import time
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -42,7 +43,14 @@ def _normalize_device(device: str) -> str:
 
 def int8_cache_exists(cache_dir: str | Path = DEFAULT_INT8_CACHE_DIR) -> bool:
     p = Path(cache_dir)
-    return (p / STATE_DICT_FILENAME).is_file() and (p / "config.json").is_file() and (p / META_FILENAME).is_file()
+    sd_path = p / STATE_DICT_FILENAME
+    if not (sd_path.is_file() and (p / "config.json").is_file() and (p / META_FILENAME).is_file()):
+        return False
+    try:
+        with zipfile.ZipFile(sd_path, "r") as zf:
+            return any(name.endswith("/data/0") or name == "data/0" for name in zf.namelist())
+    except (zipfile.BadZipFile, OSError):
+        return False
 
 
 class CachedInt8LLM2VecEncoder:
@@ -126,21 +134,35 @@ class CachedInt8LLM2VecEncoder:
 
 
 def build_and_save_int8_cache(cache_dir: str | Path = DEFAULT_INT8_CACHE_DIR) -> Path:
-    """Download (if needed), merge LLM2Vec LoRAs, quantize to TorchAO INT8 on CPU, and save to disk."""
+    """Download (if needed), merge LLM2Vec LoRAs, quantize to TorchAO INT8 on CPU, and save atomically."""
     from kimodo.model.llm2vec import LLM2VecEncoder
 
     cache_path = Path(cache_dir)
     cache_path.mkdir(parents=True, exist_ok=True)
+    final_sd_path = cache_path / STATE_DICT_FILENAME
+    tmp_sd_path = cache_path / f"{STATE_DICT_FILENAME}.tmp"
+    for stale in (final_sd_path, tmp_sd_path):
+        if stale.exists():
+            stale.unlink()
 
     t0 = time.perf_counter()
     print("Loading BF16 LLM2Vec-Llama-3-8B on CPU (downloading from Hugging Face if not cached)...")
-    encoder = LLM2VecEncoder(
-        base_model_name_or_path="McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp",
-        peft_model_name_or_path="McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp-supervised",
-        dtype="bfloat16",
-        llm_dim=4096,
-        device="cpu",
-    )
+    prev_text_dev = os.environ.get("TEXT_ENCODER_DEVICE")
+    os.environ["TEXT_ENCODER_DEVICE"] = "cpu"
+    try:
+        encoder = LLM2VecEncoder(
+            base_model_name_or_path="McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp",
+            peft_model_name_or_path="McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp-supervised",
+            dtype="bfloat16",
+            llm_dim=4096,
+            device="cpu",
+        )
+    finally:
+        if prev_text_dev is None:
+            os.environ.pop("TEXT_ENCODER_DEVICE", None)
+        else:
+            os.environ["TEXT_ENCODER_DEVICE"] = prev_text_dev
+    encoder.model.model = encoder.model.model.to("cpu")
     print(f"Loaded BF16 encoder in {time.perf_counter() - t0:.2f}s")
 
     t1 = time.perf_counter()
@@ -148,8 +170,14 @@ def build_and_save_int8_cache(cache_dir: str | Path = DEFAULT_INT8_CACHE_DIR) ->
     if hasattr(inner, "merge_and_unload"):
         encoder.model.model = inner.merge_and_unload()
         print("Merged PeftModel LoRA weights into LlamaBiModel.")
+    encoder.model.model = encoder.model.model.to("cpu")
 
     encoder.model.model.rotary_emb = LlamaRotaryEmbedding(config=encoder.model.model.config)
+    gc.collect()
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        torch.xpu.empty_cache()
+    elif torch.cuda.is_available():
+        torch.cuda.empty_cache()
     quantize_(encoder.model.model, Int8WeightOnlyConfig())
     gc.collect()
     print(f"Quantized INT8 on CPU in {time.perf_counter() - t1:.2f}s")
@@ -165,8 +193,15 @@ def build_and_save_int8_cache(cache_dir: str | Path = DEFAULT_INT8_CACHE_DIR) ->
     with open(cache_path / META_FILENAME, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
 
-    torch.save(encoder.model.model.state_dict(), cache_path / STATE_DICT_FILENAME)
-    size_gb = (cache_path / STATE_DICT_FILENAME).stat().st_size / (1024**3)
+    cpu_state_dict = {k: v.detach().to("cpu") for k, v in encoder.model.model.state_dict().items()}
+    try:
+        torch.save(cpu_state_dict, tmp_sd_path)
+        os.replace(tmp_sd_path, final_sd_path)
+    except BaseException:
+        if tmp_sd_path.exists():
+            tmp_sd_path.unlink()
+        raise
+    size_gb = final_sd_path.stat().st_size / (1024**3)
     print(f"Saved INT8 cache to {cache_path} ({size_gb:.2f} GiB) in {time.perf_counter() - t2:.2f}s")
     return cache_path
 
