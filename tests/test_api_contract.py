@@ -1458,3 +1458,29 @@ def test_auto_deduced_mode_and_promptless_pose_conditioned(env):
         },
     )
     assert r_t2m.status_code == 400
+
+
+def test_generate_empties_device_cache(env, monkeypatch):
+    emptied: list[str] = []
+
+    monkeypatch.setattr(api_server, "_empty_cache", lambda dev: emptied.append(dev))
+
+    r_ok = env["client"].post(
+        "/generate",
+        json={"prompt": "a person walks forward", "num_frames": 20, "format": "npz"},
+    )
+    assert r_ok.status_code == 200
+    assert emptied == [api_server._STATE["device"]]
+
+    # Also verify cache cleanup still runs if model inference raises.
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("simulated device error")
+
+    monkeypatch.setattr(type(env["model"]), "__call__", _boom)
+    with pytest.raises(RuntimeError, match="simulated device error"):
+        env["client"].post(
+            "/generate",
+            json={"prompt": "a person jumps", "num_frames": 20, "format": "npz"},
+        )
+    assert len(emptied) == 2
+

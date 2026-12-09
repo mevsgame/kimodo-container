@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import io
 import math
 import os
@@ -11,7 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Annotated, Any, Literal, Optional, Union
 
@@ -153,6 +154,24 @@ def _sync_device(device: str) -> None:
         torch.cuda.synchronize()
 
 
+def _inference_ctx():
+    if hasattr(torch, "no_grad"):
+        return torch.no_grad()
+    return nullcontext()
+
+
+def _empty_cache(device: Optional[str]) -> None:
+    if not device:
+        return
+    try:
+        if device.startswith("xpu") and hasattr(torch, "xpu") and torch.xpu.is_available():
+            torch.xpu.empty_cache()
+        elif device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except RuntimeError:
+        pass
+
+
 def _vram_stats(device: str) -> tuple[float, float, str]:
     if device.startswith("xpu") and hasattr(torch, "xpu") and torch.xpu.is_available():
         alloc = torch.xpu.memory_allocated() / (1024**2)
@@ -216,6 +235,8 @@ def _background_load_model() -> None:
             return_resolved_name=True,
         )
         _sync_device(device)
+        gc.collect()
+        _empty_cache(device)
         _STATE["model"] = model
         _STATE["resolved_model"] = resolved
         _STATE["device"] = device
@@ -1178,7 +1199,12 @@ def _build_constraints(
 def _get_output_skeleton(model, device: str):
     sk = model.skeleton
     if isinstance(sk, SOMASkeleton30):
-        sk = sk.somaskel77.to(device)
+        sk77 = sk.somaskel77
+        target = torch.device(device) if device else None
+        nj = getattr(sk77, "neutral_joints", None)
+        if target is not None and (nj is None or nj.device != target):
+            sk77 = sk77.to(device)
+        return sk77
     return sk
 
 
@@ -1439,18 +1465,23 @@ def _save_sample_files(
     bvh_name: Optional[str] = None
     if include_bvh:
         bvh_name = f"{stem}.bvh"
-        joints_pos = torch.from_numpy(output["posed_joints"][index]).to(device)
-        joints_rot = torch.from_numpy(output["global_rot_mats"][index]).to(device)
-        local_rot_mats = global_rots_to_local_rots(joints_rot, sk)
-        root_positions = joints_pos[:, sk.root_idx, :]
-        save_motion_bvh(
-            str(OUTPUT_DIR / bvh_name),
-            local_rot_mats,
-            root_positions,
-            skeleton=sk,
-            fps=model.fps,
-            standard_tpose=standard_tpose,
-        )
+        with _STATE["lock"]:
+            try:
+                with _inference_ctx():
+                    joints_pos = torch.from_numpy(output["posed_joints"][index]).to(device)
+                    joints_rot = torch.from_numpy(output["global_rot_mats"][index]).to(device)
+                    local_rot_mats = global_rots_to_local_rots(joints_rot, sk)
+                    root_positions = joints_pos[:, sk.root_idx, :]
+                    save_motion_bvh(
+                        str(OUTPUT_DIR / bvh_name),
+                        local_rot_mats,
+                        root_positions,
+                        skeleton=sk,
+                        fps=model.fps,
+                        standard_tpose=standard_tpose,
+                    )
+            finally:
+                _empty_cache(device)
     return bvh_name, npz_name
 
 
@@ -1504,72 +1535,81 @@ def generate(req: GenerateRequest, request: Request):
             detail="Use format='links' or format='json' when generating multiple samples.",
         )
 
-    first_heading_t = None
     first_heading_angle = opts["first_heading_angle"]
-    if first_heading_angle is not None:
-        if isinstance(first_heading_angle, list):
-            if len(first_heading_angle) != expected_batch:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"len(first_heading_angle)={len(first_heading_angle)} must match batch size {expected_batch}.",
-                )
-            first_heading_t = torch.tensor(first_heading_angle, dtype=torch.float32, device=device)
-        else:
-            first_heading_t = torch.tensor(float(first_heading_angle), dtype=torch.float32, device=device)
+    if isinstance(first_heading_angle, list) and len(first_heading_angle) != expected_batch:
+        raise HTTPException(
+            status_code=400,
+            detail=f"len(first_heading_angle)={len(first_heading_angle)} must match batch size {expected_batch}.",
+        )
 
     with _STATE["lock"]:
-        constraint_lst = _build_constraints(
-            model,
-            device,
-            total_frames,
-            req.start_pose,
-            req.end_pose,
-            req.constraints,
-        )
-        t0 = time.perf_counter()
-        if req.seed is not None:
-            seed_everything(req.seed)
+        first_heading_t = None
+        constraint_lst = None
+        try:
+            with _inference_ctx():
+                if first_heading_angle is not None:
+                    if isinstance(first_heading_angle, list):
+                        first_heading_t = torch.tensor(first_heading_angle, dtype=torch.float32, device=device)
+                    else:
+                        first_heading_t = torch.tensor(float(first_heading_angle), dtype=torch.float32, device=device)
 
-        use_postprocess = False if "g1" in (_STATE["resolved_model"] or "") else opts["post_processing"]
-        model_kwargs: dict[str, Any] = {
-            "constraint_lst": constraint_lst,
-            "num_denoising_steps": opts["steps"],
-            "num_transition_frames": opts["num_transition_frames"],
-            "post_processing": use_postprocess,
-            "root_margin": opts["root_margin"],
-            "return_numpy": True,
-            **cfg_kwargs,
-        }
-        if first_heading_t is not None:
-            model_kwargs["first_heading_angle"] = first_heading_t
+                constraint_lst = _build_constraints(
+                    model,
+                    device,
+                    total_frames,
+                    req.start_pose,
+                    req.end_pose,
+                    req.constraints,
+                )
+                t0 = time.perf_counter()
+                if req.seed is not None:
+                    seed_everything(req.seed)
 
-        if is_promptless:
-            model_kwargs["multi_prompt"] = False
-            model_kwargs["num_samples"] = req.num_samples
-            call_prompts = ""
-            call_frames = frame_list[0]
-        elif opts["multi_prompt"]:
-            model_kwargs["multi_prompt"] = True
-            model_kwargs["num_samples"] = req.num_samples
-            call_prompts: Union[str, list[str]] = prompt_list
-            call_frames: Union[int, list[int]] = frame_list
-        elif len(prompt_list) == 1:
-            model_kwargs["multi_prompt"] = False
-            model_kwargs["num_samples"] = req.num_samples
-            call_prompts = prompt_list[0]
-            call_frames = frame_list[0]
-        else:
-            model_kwargs["multi_prompt"] = False
-            call_prompts = prompt_list
-            call_frames = frame_list
+                use_postprocess = False if "g1" in (_STATE["resolved_model"] or "") else opts["post_processing"]
+                model_kwargs: dict[str, Any] = {
+                    "constraint_lst": constraint_lst,
+                    "num_denoising_steps": opts["steps"],
+                    "num_transition_frames": opts["num_transition_frames"],
+                    "post_processing": use_postprocess,
+                    "root_margin": opts["root_margin"],
+                    "return_numpy": True,
+                    **cfg_kwargs,
+                }
+                if first_heading_t is not None:
+                    model_kwargs["first_heading_angle"] = first_heading_t
 
-        output = model(
-            call_prompts,
-            call_frames,
-            **model_kwargs,
-        )
-        _sync_device(device)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if is_promptless:
+                    model_kwargs["multi_prompt"] = False
+                    model_kwargs["num_samples"] = req.num_samples
+                    call_prompts = ""
+                    call_frames = frame_list[0]
+                elif opts["multi_prompt"]:
+                    model_kwargs["multi_prompt"] = True
+                    model_kwargs["num_samples"] = req.num_samples
+                    call_prompts: Union[str, list[str]] = prompt_list
+                    call_frames: Union[int, list[int]] = frame_list
+                elif len(prompt_list) == 1:
+                    model_kwargs["multi_prompt"] = False
+                    model_kwargs["num_samples"] = req.num_samples
+                    call_prompts = prompt_list[0]
+                    call_frames = frame_list[0]
+                else:
+                    model_kwargs["multi_prompt"] = False
+                    call_prompts = prompt_list
+                    call_frames = frame_list
+
+                output = model(
+                    call_prompts,
+                    call_frames,
+                    **model_kwargs,
+                )
+                _sync_device(device)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        finally:
+            constraint_lst = None
+            first_heading_t = None
+            gc.collect()
+            _empty_cache(device)
 
     sk = _get_output_skeleton(model, device)
     resolved_model = _STATE["resolved_model"]
@@ -1659,21 +1699,26 @@ def generate(req: GenerateRequest, request: Request):
         return JSONResponse(content=payload, headers=headers)
 
     if req.format == "bvh":
-        joints_pos = torch.from_numpy(output["posed_joints"][0]).to(device)
-        joints_rot = torch.from_numpy(output["global_rot_mats"][0]).to(device)
-        local_rot_mats = global_rots_to_local_rots(joints_rot, sk)
-        root_positions = joints_pos[:, sk.root_idx, :]
         with tempfile.NamedTemporaryFile(suffix=".bvh", delete=False) as tmp:
             tmp_path = tmp.name
         try:
-            save_motion_bvh(
-                tmp_path,
-                local_rot_mats,
-                root_positions,
-                skeleton=sk,
-                fps=model.fps,
-                standard_tpose=opts["bvh_standard_tpose"],
-            )
+            with _STATE["lock"]:
+                try:
+                    with _inference_ctx():
+                        joints_pos = torch.from_numpy(output["posed_joints"][0]).to(device)
+                        joints_rot = torch.from_numpy(output["global_rot_mats"][0]).to(device)
+                        local_rot_mats = global_rots_to_local_rots(joints_rot, sk)
+                        root_positions = joints_pos[:, sk.root_idx, :]
+                        save_motion_bvh(
+                            tmp_path,
+                            local_rot_mats,
+                            root_positions,
+                            skeleton=sk,
+                            fps=model.fps,
+                            standard_tpose=opts["bvh_standard_tpose"],
+                        )
+                finally:
+                    _empty_cache(device)
             with open(tmp_path, "rb") as f:
                 data = f.read()
         finally:
